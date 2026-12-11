@@ -11,7 +11,7 @@ IMHuman — prototype de navigation « humaine » sur le fil Instagram d'un comp
 - Objectif prioritaire : RAM < 500 Mo (options Brave sobres, rechargement périodique,
   aucun historique de posts en mémoire, panneau Tkinter minimal).
 
-Utilise un compte Instagram réel connecté dans un profil Brave dédié (./instagram_profile).
+Utilise le compte Instagram déjà connecté dans Brave sur la machine.
 """
 
 import argparse
@@ -21,6 +21,7 @@ import random
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -451,11 +452,58 @@ def _brave_profile_verrouille(user_data_dir: Path) -> bool:
     return False
 
 
+def _pids_brave_pour_profil(user_data_dir: Path) -> list[int]:
+    pids = []
+    cible = str(user_data_dir)
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return pids
+    for proc in proc_root.iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            cmd = (proc / "cmdline").read_bytes().decode(errors="ignore")
+        except OSError:
+            continue
+        if "brave" in cmd.lower() and cible in cmd:
+            pids.append(int(proc.name))
+    return pids
+
+
+def fermer_brave(holder: dict, force_kill: bool = False) -> None:
+    ctx = holder.get("ctx")
+    try:
+        if ctx:
+            ctx.close()
+    except Exception:
+        pass
+    holder["ctx"] = None
+    if not force_kill:
+        return
+    user_data_dir = holder.get("user_data_dir")
+    if not user_data_dir:
+        return
+    pids = _pids_brave_pour_profil(Path(user_data_dir))
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if pids:
+        time.sleep(0.5)
+    for pid in _pids_brave_pour_profil(Path(user_data_dir)):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def ouvrir_session(pw, args, holder: dict):
     """Utilise la session Instagram déjà connectée dans Brave ; n'ouvre jamais de page de login."""
     headless = not args.show_window
     brave_dir = brave_user_data_dir_defaut()
     brave_profile_dir = getattr(args, "brave_profile_directory", "Default") or "Default"
+    holder["user_data_dir"] = str(brave_dir)
 
     if not brave_dir.exists():
         demander_connexion_manuelle()
@@ -542,22 +590,26 @@ def tenter_like(page, post, libs: dict, dry_run: bool) -> str:
     return "aime" if a_clique and post.locator(sel_unlike).count() > 0 else "echec"
 
 
-def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: int) -> None:
+def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: int, only_scroll: bool, only_likes: bool) -> None:
     for _ in range(2):  # au plus 2 posts par cycle de défilement
-        if ETAT["likes"] >= cible:
+        if not only_scroll and ETAT["likes"] >= cible:
             return
         if not page.evaluate(JS_MARQUER_POST):
             return
         post = page.locator('article[data-imh="en-cours"]').first
         try:
-            if random.random() < taux:
-                res = tenter_like(page, post, libs, dry_run)
-                if res in ("aime", "simule"):
-                    ETAT["likes"] += 1
-                    log(f"Like {'simulé' if res == 'simule' else 'effectué'} ({ETAT['likes']}/{cible}).")
-                elif res == "echec":
-                    log("Bouton like introuvable/illisible après 2 essais : post suivant.")
-                page.wait_for_timeout(random.randint(800, 2500))
+            if only_scroll:
+                pass
+            else:
+                doit_liker = True if only_likes else (random.random() < taux)
+                if doit_liker:
+                    res = tenter_like(page, post, libs, dry_run)
+                    if res in ("aime", "simule"):
+                        ETAT["likes"] += 1
+                        log(f"Like {'simulé' if res == 'simule' else 'effectué'} ({ETAT['likes']}/{cible}).")
+                    elif res == "echec":
+                        log("Bouton like introuvable/illisible après 2 essais : post suivant.")
+                    page.wait_for_timeout(random.randint(800, 2500))
         finally:
             page.evaluate(JS_TERMINER_POST)
 
@@ -565,20 +617,23 @@ def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: 
 def boucle_principale(page, args, cible: int, duree_max: int) -> str:
     taux = random.uniform(*TAUX_LIKE)
     libs = LIBELLES[detecter_langue(page)]
-    log(f"Objectif : {cible} likes max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}"
+    only_scroll = bool(getattr(args, "only_scroll", False))
+    only_likes = bool(getattr(args, "only_likes", False))
+    mode = "scroll seulement" if only_scroll else ("likes seulement" if only_likes else "scroll + likes")
+    log(f"Objectif : {cible} likes max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}, mode={mode}"
         f"{' [DRY-RUN]' if args.dry_run else ''}.")
     dernier_reload = time.monotonic()
     while True:
         if temps_ecoule() >= duree_max:
             return "duree_max_atteinte"
-        if ETAT["likes"] >= cible:
+        if not only_scroll and ETAT["likes"] >= cible:
             return "objectif_likes_atteint"
         verifier_etat_page(page)
         gerer_popups(page)
         defiler_un_peu(page)
         ETAT["scrolls"] += 1
         log_progression()
-        traiter_posts_visibles(page, libs, taux, args.dry_run, cible)
+        traiter_posts_visibles(page, libs, taux, args.dry_run, cible, only_scroll, only_likes)
         time.sleep(random.uniform(*PAUSE_LECTURE))  # « lecture »
         if time.monotonic() - dernier_reload >= RELOAD_TOUTES_S:
             log("Rechargement périodique (libère la mémoire du DOM).")
@@ -602,9 +657,10 @@ def main() -> int:
             "  3. Lancez: ./lancer.sh\n"
             "\n"
             "Exemples:\n"
-            "  ./lancer.sh                         utilise le compte Instagram déjà connecté dans Brave\n"
-            "  ./lancer.sh --dry-run --show-window test visible sans liker\n"
-            "  ./lancer.sh --brave-profile-directory \"Profile 1\"  profil Brave spécifique\n"
+            "  ./lancer.sh                         scroll + likes (défaut)\n"
+            "  ./lancer.sh --only-scroll           scroll seulement, aucun like\n"
+            "  ./lancer.sh --only-likes            like les posts visibles (sans scroll aléatoire inutile)\n"
+            "  ./lancer.sh --dry-run --show-window test visible sans liker réellement\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -612,7 +668,10 @@ def main() -> int:
     p.add_argument("--panel", action="store_true", help="petit tableau de bord Tkinter")
     p.add_argument("--brave-profile-directory", default="Default",
                    help="nom du profil Brave à utiliser (défaut: Default)")
-    p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--only-scroll", action="store_true", help="fait uniquement défiler le fil (aucun like)")
+    mode.add_argument("--only-likes", action="store_true", help="like les posts rencontrés (sans mode aléatoire)")
+    p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer (test sans action réelle)")
     args = p.parse_args()
 
     # SIGTERM traité comme Ctrl+C → fermeture propre du navigateur
@@ -620,12 +679,15 @@ def main() -> int:
 
     stats = charger_stats()
     restant = PLAFOND_QUOTIDIEN - likes_du_jour(stats)
-    if restant <= 0 and not args.dry_run:
+    only_scroll = bool(getattr(args, "only_scroll", False))
+    if not only_scroll and restant <= 0 and not args.dry_run:
         log(f"Plafond quotidien atteint ({PLAFOND_QUOTIDIEN} likes) : aucune action aujourd'hui.")
         return 0
     cible = random.randint(*CIBLE_LIKES)
-    if not args.dry_run:
+    if not args.dry_run and not only_scroll:
         cible = min(cible, restant)
+    if only_scroll:
+        cible = 0
     duree_max = random.randint(DUREE_MAX_MIN[0] * 60, DUREE_MAX_MIN[1] * 60)
 
     if args.panel:
@@ -633,7 +695,7 @@ def main() -> int:
 
     ETAT["debut"] = time.monotonic()
     motif, code = "inconnu", 0
-    holder = {"ctx": None}
+    holder = {"ctx": None, "user_data_dir": str(brave_user_data_dir_defaut())}
     try:
         with sync_playwright() as pw:
             try:
@@ -646,26 +708,31 @@ def main() -> int:
                       " Session arrêtée immédiatement ; aucun contournement n'est tenté.\n" + "!" * 60, flush=True)
             except SessionExpiree:
                 motif, code = "session_expiree", 3
-                log("Session non connectée. Relancez avec --connexion.")
+                log("Session Instagram non connectée dans Brave.")
             except KeyboardInterrupt:
                 motif = "interruption_utilisateur"
-                log("Interruption (Ctrl+C) : fermeture propre du navigateur…")
+                log("Interruption (Ctrl+C) : fermeture de l'application et de Brave…")
+                fermer_brave(holder, force_kill=True)
             except PWError as e:
                 motif, code = "erreur_playwright", 1
                 log(f"Erreur Playwright : {str(e).splitlines()[0]}")
             finally:
-                try:
-                    if holder["ctx"]:
-                        holder["ctx"].close()  # préserve le profil sans corruption
-                except Exception:
-                    pass
-    except (KeyboardInterrupt, EOFError):
+                if motif == "interruption_utilisateur":
+                    fermer_brave(holder, force_kill=True)
+                else:
+                    fermer_brave(holder, force_kill=False)
+    except KeyboardInterrupt:
         motif = "interruption_utilisateur"
+        fermer_brave(holder, force_kill=True)
+    except EOFError:
+        motif = "interruption_utilisateur"
+        fermer_brave(holder, force_kill=True)
     except SystemExit as e:
         motif = "arret"
         code = e.code if isinstance(e.code, int) else 1
         if e.code:
             log(str(e))
+        fermer_brave(holder, force_kill=False)
     finally:
         ETAT["fin"] = time.monotonic()
         ETAT["fini"] = True
