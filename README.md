@@ -13,6 +13,7 @@ Défile `/`, aime ~20-30 % des posts, s'arrête seul. Aucun commentaire, aucune 
 
 ```bash
 ./lancer.sh                             # scroll + likes (défaut), compte Brave déjà connecté
+./lancer.sh --config                    # ouvre la fenêtre de configuration
 ./lancer.sh --only-scroll               # scroll seulement
 ./lancer.sh --only-likes                # like seulement
 ./lancer.sh --dry-run                   # test sans liker réellement
