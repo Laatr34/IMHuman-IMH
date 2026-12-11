@@ -200,7 +200,7 @@ def sauver_stats(stats: dict, motif: str, dry_run: bool) -> None:
 # Panneau Tkinter (facultatif, minimal)
 # --------------------------------------------------------------------------- #
 def lancer_panel() -> None:
-    """Fenêtre minimale (3 libellés) dans un thread dédié ; tout appel Tk reste dans ce thread."""
+    """Petit tableau de bord Tkinter dans un thread dédié."""
     def run():
         try:
             import tkinter as tk
@@ -212,11 +212,23 @@ def lancer_panel() -> None:
         except Exception as e:  # pas d'affichage (SSH sans X) par ex.
             log(f"Panneau impossible (pas d'affichage ?) : {e}")
             return
-        root.title("IMHuman")
-        root.geometry("250x110")
+        root.title("IMHuman - Dashboard")
+        root.geometry("320x180")
         root.resizable(False, False)
+        root.configure(bg="#1f1f24")
+
+        header = tk.Frame(root, bg="#1f1f24")
+        header.pack(fill="x", padx=12, pady=(10, 6))
+        _dessiner_logo_imh(header, tk, size=46, bg="#1f1f24").pack(side="left", padx=(0, 10))
+        titles = tk.Frame(header, bg="#1f1f24")
+        titles.pack(side="left")
+        tk.Label(titles, text="IMHuman", bg="#1f1f24", fg="white", font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
+        tk.Label(titles, text="Session Instagram (Brave)", bg="#1f1f24", fg="#b8b8c2", font=("TkDefaultFont", 9)).pack(anchor="w")
+
+        card = tk.Frame(root, bg="#2a2a31", bd=0, highlightthickness=0)
+        card.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         txt = tk.StringVar()
-        tk.Label(root, textvariable=txt, justify="left", font=("TkDefaultFont", 11)).pack(padx=12, pady=12)
+        tk.Label(card, textvariable=txt, justify="left", bg="#2a2a31", fg="#f2f2f2", font=("TkDefaultFont", 10)).pack(anchor="w", padx=12, pady=12)
 
         def maj():
             fin = " (terminé)" if ETAT["fini"] else ""
@@ -483,16 +495,37 @@ def _brave_profile_verrouille(user_data_dir: Path) -> bool:
     return False
 
 
+def normaliser_limite_quotidienne(val) -> int | None:
+    """None = illimité."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v in {"undefined", "infini", "infinite", "none", "null", "illimite", "illimité", ""}:
+            return None
+        val = v
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 40
+    if n < 0:
+        return None
+    return n
+
+
 def charger_config() -> dict:
-    cfg = {"max_likes": 0, "duree_minutes": 0, "max_consecutive_likes": 2, "only_scroll": False, "only_likes": False}
+    cfg = {"max_likes": 0, "duree_minutes": 0, "max_consecutive_likes": 2, "only_scroll": False, "only_likes": False, "daily_limit": 40}
     if not CONFIG_FILE.exists():
         return cfg
     try:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            cfg.update({k: data.get(k, v) for k, v in cfg.items()})
+            for k, v in cfg.items():
+                if k in data:
+                    cfg[k] = data[k]
     except (OSError, json.JSONDecodeError):
         pass
+    cfg["daily_limit"] = normaliser_limite_quotidienne(cfg.get("daily_limit", 40))
     return cfg
 
 
@@ -500,6 +533,13 @@ def sauver_config(cfg: dict) -> None:
     tmp = CONFIG_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, CONFIG_FILE)
+
+
+def _dessiner_logo_imh(parent, tk_module, size=56, bg="#1f1f24"):
+    c = tk_module.Canvas(parent, width=size, height=size, bg=bg, highlightthickness=0)
+    c.create_oval(4, 4, size - 4, size - 4, fill="#E1306C", outline="#F77737", width=2)
+    c.create_text(size // 2, size // 2, text="IMH", fill="white", font=("TkDefaultFont", 14, "bold"))
+    return c
 
 
 def ouvrir_config_gui() -> dict | None:
@@ -512,26 +552,56 @@ def ouvrir_config_gui() -> dict | None:
 
     result = {"cfg": None}
     root = tk.Tk()
-    root.title("IMHuman - Config")
-    root.geometry("360x260")
+    root.title("IMHuman - Configuration")
+    root.geometry("460x390")
     root.resizable(False, False)
+    root.configure(bg="#1f1f24")
 
-    frm = ttk.Frame(root, padding=12)
-    frm.pack(fill="both", expand=True)
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("TFrame", background="#1f1f24")
+    style.configure("Card.TFrame", background="#2a2a31")
+    style.configure("TLabel", background="#2a2a31", foreground="#f2f2f2", font=("TkDefaultFont", 10))
+    style.configure("Header.TLabel", background="#1f1f24", foreground="#ffffff", font=("TkDefaultFont", 14, "bold"))
+    style.configure("Sub.TLabel", background="#1f1f24", foreground="#b8b8c2", font=("TkDefaultFont", 9))
+    style.configure("TEntry", fieldbackground="#1b1b20", foreground="#ffffff")
+    style.configure("TCombobox", fieldbackground="#1b1b20", foreground="#ffffff")
+    style.configure("Accent.TButton", font=("TkDefaultFont", 10, "bold"))
+
+    header = ttk.Frame(root, padding=(16, 14, 16, 8))
+    header.pack(fill="x")
+    logo = _dessiner_logo_imh(header, tk, size=58, bg="#1f1f24")
+    logo.pack(side="left", padx=(0, 12))
+    title_box = ttk.Frame(header)
+    title_box.pack(side="left", fill="x")
+    ttk.Label(title_box, text="IMHuman", style="Header.TLabel").pack(anchor="w")
+    ttk.Label(title_box, text="Configuration de session Instagram", style="Sub.TLabel").pack(anchor="w")
+
+    card = ttk.Frame(root, padding=16, style="Card.TFrame")
+    card.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
     v_likes = tk.StringVar(value=str(cfg.get("max_likes", 0)))
     v_duree = tk.StringVar(value=str(cfg.get("duree_minutes", 0)))
     v_cons = tk.StringVar(value=str(cfg.get("max_consecutive_likes", 2)))
+    v_daily = tk.StringVar(value=("undefined" if cfg.get("daily_limit") is None else str(cfg.get("daily_limit", 40))))
     v_mode = tk.StringVar(value="scroll" if cfg.get("only_scroll") else ("likes" if cfg.get("only_likes") else "mix"))
 
-    ttk.Label(frm, text="Max likes (0 = auto)").grid(row=0, column=0, sticky="w", pady=4)
-    ttk.Entry(frm, textvariable=v_likes, width=10).grid(row=0, column=1, sticky="w")
-    ttk.Label(frm, text="Durée minutes (0 = auto)").grid(row=1, column=0, sticky="w", pady=4)
-    ttk.Entry(frm, textvariable=v_duree, width=10).grid(row=1, column=1, sticky="w")
-    ttk.Label(frm, text="Likes consécutifs max").grid(row=2, column=0, sticky="w", pady=4)
-    ttk.Entry(frm, textvariable=v_cons, width=10).grid(row=2, column=1, sticky="w")
-    ttk.Label(frm, text="Mode").grid(row=3, column=0, sticky="w", pady=4)
-    ttk.Combobox(frm, textvariable=v_mode, values=["mix", "scroll", "likes"], width=8, state="readonly").grid(row=3, column=1, sticky="w")
+    champs = [
+        ("Max likes / session (0 = auto)", v_likes),
+        ("Durée (minutes, 0 = auto)", v_duree),
+        ("Likes consécutifs max", v_cons),
+        ("Limite likes / jour (undefined = infini)", v_daily),
+    ]
+    for i, (label, var) in enumerate(champs):
+        ttk.Label(card, text=label).grid(row=i, column=0, sticky="w", pady=7)
+        e = ttk.Entry(card, textvariable=var, width=14)
+        e.grid(row=i, column=1, sticky="e", pady=7)
+    ttk.Label(card, text="Mode").grid(row=4, column=0, sticky="w", pady=7)
+    ttk.Combobox(card, textvariable=v_mode, values=["mix", "scroll", "likes"], width=12, state="readonly").grid(row=4, column=1, sticky="e", pady=7)
+    card.columnconfigure(0, weight=1)
 
     def save():
         try:
@@ -541,8 +611,18 @@ def ouvrir_config_gui() -> dict | None:
         except ValueError:
             messagebox.showerror("Erreur", "Valeurs numériques invalides.")
             return
+        daily_raw = v_daily.get().strip()
+        daily = normaliser_limite_quotidienne(daily_raw)
+        if daily_raw and daily is not None:
+            try:
+                int(daily_raw)
+            except ValueError:
+                if daily_raw.lower() not in {"undefined", "infini", "infinite", "none", "null", "illimite", "illimité"}:
+                    messagebox.showerror("Erreur", "Limite quotidienne invalide (nombre ou undefined).")
+                    return
         mode = v_mode.get()
         out = {"max_likes": ml, "duree_minutes": dm, "max_consecutive_likes": mc,
+               "daily_limit": daily,
                "only_scroll": mode == "scroll", "only_likes": mode == "likes"}
         sauver_config(out)
         result["cfg"] = out
@@ -551,10 +631,10 @@ def ouvrir_config_gui() -> dict | None:
     def cancel():
         root.destroy()
 
-    btns = ttk.Frame(frm)
-    btns.grid(row=5, column=0, columnspan=2, pady=16, sticky="e")
-    ttk.Button(btns, text="Annuler", command=cancel).pack(side="right", padx=4)
-    ttk.Button(btns, text="Enregistrer", command=save).pack(side="right")
+    btns = ttk.Frame(root)
+    btns.pack(fill="x", padx=16, pady=(0, 16))
+    ttk.Button(btns, text="Enregistrer", command=save, style="Accent.TButton").pack(side="right", padx=4)
+    ttk.Button(btns, text="Annuler", command=cancel).pack(side="right")
     root.mainloop()
     return result["cfg"]
 
@@ -856,22 +936,23 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
 
     stats = charger_stats()
-    restant = PLAFOND_QUOTIDIEN - likes_du_jour(stats)
     only_scroll = bool(getattr(args, "only_scroll", False))
     max_likes = int(getattr(args, "max_likes", 0) or 0)
     max_consecutifs = int(getattr(args, "max_consecutive_likes", 2) or 2)
     duration_min = int(getattr(args, "duration_min", 0) or 0)
+    daily_limit = normaliser_limite_quotidienne(cfg.get("daily_limit", PLAFOND_QUOTIDIEN))
+    restant = None if daily_limit is None else (daily_limit - likes_du_jour(stats))
     if max_consecutifs < 1:
         max_consecutifs = 1
-    if not only_scroll and restant <= 0 and not args.dry_run:
-        log(f"Plafond quotidien atteint ({PLAFOND_QUOTIDIEN} likes) : aucune action aujourd'hui.")
+    if not only_scroll and restant is not None and restant <= 0 and not args.dry_run:
+        log(f"Plafond quotidien atteint ({daily_limit} likes) : aucune action aujourd'hui.")
         return 0
     if max_likes > 0:
         cible = max_likes
     else:
         cible = random.randint(*CIBLE_LIKES)
-    if not args.dry_run and not only_scroll:
-        cible = min(cible, restant)
+    if not args.dry_run and not only_scroll and restant is not None:
+        cible = min(cible, max(0, restant))
     if only_scroll:
         cible = 0
     args.max_consecutive_likes = max_consecutifs
