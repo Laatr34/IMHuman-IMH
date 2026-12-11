@@ -40,6 +40,7 @@ from playwright.sync_api import sync_playwright
 BASE_URL = "https://www.instagram.com"
 PROFIL_DIR = Path("./instagram_profile")      # session persistante dédiée (cookies)
 STATS_FILE = Path("./stats_instagram.json")   # historique + compteur quotidien
+CONFIG_FILE = Path("./config_instagram.json")  # configuration utilisateur
 
 # Plafond quotidien GLOBAL de likes (modifiable).
 # Justification : un utilisateur réel aime typiquement quelques dizaines de posts par jour ;
@@ -104,7 +105,7 @@ SELECTEURS_VERIF = ('input[name="security_code"]', 'input[name="verificationCode
 # --------------------------------------------------------------------------- #
 # État partagé minimal (seuls compteurs conservés en mémoire)
 # --------------------------------------------------------------------------- #
-ETAT = {"likes": 0, "scrolls": 0, "likes_consecutifs": 0, "debut": time.monotonic(), "fin": None, "fini": False}
+ETAT = {"likes": 0, "scrolls": 0, "likes_consecutifs": 0, "cooldown_posts": 0, "debut": time.monotonic(), "fin": None, "fini": False}
 
 
 class VerificationRequise(Exception):
@@ -482,6 +483,82 @@ def _brave_profile_verrouille(user_data_dir: Path) -> bool:
     return False
 
 
+def charger_config() -> dict:
+    cfg = {"max_likes": 0, "duree_minutes": 0, "max_consecutive_likes": 2, "only_scroll": False, "only_likes": False}
+    if not CONFIG_FILE.exists():
+        return cfg
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            cfg.update({k: data.get(k, v) for k, v in cfg.items()})
+    except (OSError, json.JSONDecodeError):
+        pass
+    return cfg
+
+
+def sauver_config(cfg: dict) -> None:
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_FILE)
+
+
+def ouvrir_config_gui() -> dict | None:
+    cfg = charger_config()
+    try:
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+    except Exception as e:
+        raise SystemExit(f"Tkinter indisponible pour --config : {e}")
+
+    result = {"cfg": None}
+    root = tk.Tk()
+    root.title("IMHuman - Config")
+    root.geometry("360x260")
+    root.resizable(False, False)
+
+    frm = ttk.Frame(root, padding=12)
+    frm.pack(fill="both", expand=True)
+
+    v_likes = tk.StringVar(value=str(cfg.get("max_likes", 0)))
+    v_duree = tk.StringVar(value=str(cfg.get("duree_minutes", 0)))
+    v_cons = tk.StringVar(value=str(cfg.get("max_consecutive_likes", 2)))
+    v_mode = tk.StringVar(value="scroll" if cfg.get("only_scroll") else ("likes" if cfg.get("only_likes") else "mix"))
+
+    ttk.Label(frm, text="Max likes (0 = auto)").grid(row=0, column=0, sticky="w", pady=4)
+    ttk.Entry(frm, textvariable=v_likes, width=10).grid(row=0, column=1, sticky="w")
+    ttk.Label(frm, text="Durée minutes (0 = auto)").grid(row=1, column=0, sticky="w", pady=4)
+    ttk.Entry(frm, textvariable=v_duree, width=10).grid(row=1, column=1, sticky="w")
+    ttk.Label(frm, text="Likes consécutifs max").grid(row=2, column=0, sticky="w", pady=4)
+    ttk.Entry(frm, textvariable=v_cons, width=10).grid(row=2, column=1, sticky="w")
+    ttk.Label(frm, text="Mode").grid(row=3, column=0, sticky="w", pady=4)
+    ttk.Combobox(frm, textvariable=v_mode, values=["mix", "scroll", "likes"], width=8, state="readonly").grid(row=3, column=1, sticky="w")
+
+    def save():
+        try:
+            ml = max(0, int(v_likes.get().strip() or 0))
+            dm = max(0, int(v_duree.get().strip() or 0))
+            mc = max(1, int(v_cons.get().strip() or 2))
+        except ValueError:
+            messagebox.showerror("Erreur", "Valeurs numériques invalides.")
+            return
+        mode = v_mode.get()
+        out = {"max_likes": ml, "duree_minutes": dm, "max_consecutive_likes": mc,
+               "only_scroll": mode == "scroll", "only_likes": mode == "likes"}
+        sauver_config(out)
+        result["cfg"] = out
+        root.destroy()
+
+    def cancel():
+        root.destroy()
+
+    btns = ttk.Frame(frm)
+    btns.grid(row=5, column=0, columnspan=2, pady=16, sticky="e")
+    ttk.Button(btns, text="Annuler", command=cancel).pack(side="right", padx=4)
+    ttk.Button(btns, text="Enregistrer", command=save).pack(side="right")
+    root.mainloop()
+    return result["cfg"]
+
+
 def _pids_brave_pour_profil(user_data_dir: Path) -> list[int]:
     pids = []
     cible = str(user_data_dir)
@@ -630,32 +707,54 @@ def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: 
         try:
             if only_scroll:
                 ETAT["likes_consecutifs"] = 0
+                ETAT["cooldown_posts"] = 0
                 continue
+
             limite = max(1, max_consecutifs)
+            if ETAT.get("cooldown_posts", 0) > 0:
+                ETAT["cooldown_posts"] -= 1
+                ETAT["likes_consecutifs"] = 0
+                page.wait_for_timeout(random.randint(400, 1200))
+                continue
+
             peut_liker = ETAT["likes_consecutifs"] < limite
             doit_liker = False
             if only_likes:
                 doit_liker = peut_liker
-                if not peut_liker:
-                    log("Pause likes : évite des likes consécutifs.")
             else:
-                if peut_liker and random.random() < taux:
-                    doit_liker = True
-                elif not peut_liker:
-                    # force une pause après une série de likes
-                    doit_liker = False
+                doit_liker = peut_liker and (random.random() < taux)
+
+            if not peut_liker and not only_scroll:
+                # Après une série de likes, on laisse passer quelques posts
+                ETAT["cooldown_posts"] = random.randint(1, 3)
+                ETAT["likes_consecutifs"] = 0
+                log("Pause likes : on saute quelques posts pour éviter un pattern.")
+                page.wait_for_timeout(random.randint(400, 1200))
+                continue
 
             if doit_liker:
+                delai = random.uniform(1.5, 9.5)
+                log(f"Post ciblé : pause {delai:.1f}s avant like...")
+                page.wait_for_timeout(int(delai * 1000))
+                visible = False
+                try:
+                    visible = post.is_visible() and post.bounding_box() is not None
+                except PWError:
+                    visible = False
+                if not visible:
+                    ETAT["likes_consecutifs"] = 0
+                    continue
                 res = tenter_like(page, post, libs, dry_run)
                 if res in ("aime", "simule"):
                     ETAT["likes"] += 1
                     ETAT["likes_consecutifs"] += 1
                     log(f"Like {'simulé' if res == 'simule' else 'effectué'} ({ETAT['likes']}/{cible}).")
+                    if ETAT["likes_consecutifs"] >= limite:
+                        ETAT["cooldown_posts"] = random.randint(1, 3)
                 elif res == "echec":
                     ETAT["likes_consecutifs"] = 0
-                    log("Bouton like introuvable/illisible après 2 essais : post suivant.")
                 elif res == "deja":
-                    # déjà aimé: ne compte pas comme action, on ne casse pas la série artificiellement
+                    # déjà aimé : on ne force pas un like, on continue naturellement
                     pass
                 page.wait_for_timeout(random.randint(800, 2500))
             else:
@@ -725,11 +824,33 @@ def main() -> int:
     mode.add_argument("--only-scroll", action="store_true", help="fait uniquement défiler le fil (aucun like)")
     mode.add_argument("--only-likes", action="store_true", help="like les posts rencontrés (sans mode aléatoire)")
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer (test sans action réelle)")
-    p.add_argument("--max-likes", type=int, default=0,
-                   help="nombre max de likes pour cette session (0 = valeur aléatoire sûre)")
-    p.add_argument("--max-consecutive-likes", type=int, default=2,
-                   help="max de likes d'affilée avant de scroller sans liker (défaut: 2)")
+    p.add_argument("--max-likes", type=int, default=None,
+                   help="nombre max de likes pour cette session (défaut: config ou aléatoire sûr)")
+    p.add_argument("--duration-min", type=int, default=None,
+                   help="durée de fonctionnement en minutes (défaut: config ou aléatoire 15-25)")
+    p.add_argument("--max-consecutive-likes", type=int, default=None,
+                   help="max de likes d'affilée avant de scroller sans liker (défaut: config ou 2)")
+    p.add_argument("--config", action="store_true", help="ouvre une petite fenêtre pour régler la configuration")
     args = p.parse_args()
+
+    if args.config:
+        cfg = ouvrir_config_gui()
+        if cfg:
+            log(f"Configuration enregistrée dans {CONFIG_FILE}")
+        return 0
+
+    cfg = charger_config()
+    if args.max_likes is None:
+        args.max_likes = int(cfg.get("max_likes", 0) or 0)
+    if args.duration_min is None:
+        args.duration_min = int(cfg.get("duree_minutes", 0) or 0)
+    if args.max_consecutive_likes is None:
+        args.max_consecutive_likes = int(cfg.get("max_consecutive_likes", 2) or 2)
+    if not args.only_scroll and not args.only_likes:
+        if cfg.get("only_scroll"):
+            args.only_scroll = True
+        elif cfg.get("only_likes"):
+            args.only_likes = True
 
     # SIGTERM traité comme Ctrl+C → fermeture propre du navigateur
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -739,6 +860,7 @@ def main() -> int:
     only_scroll = bool(getattr(args, "only_scroll", False))
     max_likes = int(getattr(args, "max_likes", 0) or 0)
     max_consecutifs = int(getattr(args, "max_consecutive_likes", 2) or 2)
+    duration_min = int(getattr(args, "duration_min", 0) or 0)
     if max_consecutifs < 1:
         max_consecutifs = 1
     if not only_scroll and restant <= 0 and not args.dry_run:
@@ -753,7 +875,10 @@ def main() -> int:
     if only_scroll:
         cible = 0
     args.max_consecutive_likes = max_consecutifs
-    duree_max = random.randint(DUREE_MAX_MIN[0] * 60, DUREE_MAX_MIN[1] * 60)
+    if duration_min > 0:
+        duree_max = duration_min * 60
+    else:
+        duree_max = random.randint(DUREE_MAX_MIN[0] * 60, DUREE_MAX_MIN[1] * 60)
 
     if args.panel:
         lancer_panel()
