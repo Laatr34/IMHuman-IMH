@@ -87,13 +87,11 @@ LIBELLES = {
 }
 
 # Boutons de pop-ups à refuser/fermer (toutes langues confondues, texte exact, insensible à la casse).
-# On ne clique QUE sur des refus/reports : jamais « Autoriser », « Activer », « S'abonner », etc.
+# On ne clique QUE sur des refus/fermetures, jamais « Activer », « S'abonner », etc.
 TEXTES_POPUPS = [
     "Pas maintenant", "Plus tard", "Not now", "Not Now",                       # notifications, etc.
     "Refuser les cookies facultatifs", "Decline optional cookies",             # cookies
     "Autoriser uniquement les cookies essentiels", "Only allow essential cookies",
-    "Allow all cookies", "Autoriser tous les cookies",
-    "Allow essential and optional cookies", "Autoriser les cookies essentiels et optionnels",
 ]
 
 # Motifs d'URL / sélecteurs signalant une vérification de sécurité (on NE tente PAS de contourner)
@@ -538,18 +536,27 @@ def connexion_manuelle(pw, identifiant: str = "", mot_de_passe: str = "") -> Non
             pass
 
 
+def _brave_profile_verrouille(user_data_dir: Path) -> bool:
+    for nom in ("SingletonLock", "SingletonSocket", "lockfile"):
+        p = user_data_dir / nom
+        if p.exists():
+            return True
+    return False
+
+
 def ouvrir_session(pw, args, holder: dict):
-    """Vérifie la session ; utilise le profil Brave existant si demandé, sinon le profil dédié."""
+    """Vérifie la session ; privilégie le profil Brave existant si déjà connecté."""
     headless = not args.show_window
     use_brave = bool(getattr(args, "use_brave_profile", False))
-    user_data_dir = brave_user_data_dir_defaut() if use_brave else PROFIL_DIR
-    profile_dir = getattr(args, "brave_profile_directory", "Default") if use_brave else None
     identifiant = getattr(args, "username", "") or os.environ.get("IMH_USERNAME", "")
     mot_de_passe = getattr(args, "password", "") or os.environ.get("IMH_PASSWORD", "")
 
+    brave_dir = brave_user_data_dir_defaut()
+    brave_profile_dir = getattr(args, "brave_profile_directory", "Default") or "Default"
+
     if use_brave:
-        log(f"Utilisation du profil Brave existant : {user_data_dir} ({profile_dir})")
-        ctx, page = lancer_brave(pw, headless, user_data_dir=user_data_dir, profile_directory=profile_dir)
+        log(f"Utilisation du profil Brave existant : {brave_dir} ({brave_profile_dir})")
+        ctx, page = lancer_brave(pw, headless, user_data_dir=brave_dir, profile_directory=brave_profile_dir)
         holder["ctx"] = ctx
         aller_accueil(page)
         if detecter_verification(page):
@@ -559,7 +566,7 @@ def ouvrir_session(pw, args, holder: dict):
             holder["ctx"] = None
             raise SystemExit(
                 "Aucun compte Instagram connecté dans ce profil Brave.\n"
-                "→ Connectez-vous à Instagram dans Brave (profil concerné), fermez Brave, puis relancez ;\n"
+                "→ Connectez-vous à Instagram dans Brave, fermez Brave, puis relancez ;\n"
                 "  ou utilisez --connexion pour créer une session dans le profil dédié."
             )
         log("Session active : compte Instagram détecté dans Brave.")
@@ -570,25 +577,52 @@ def ouvrir_session(pw, args, holder: dict):
         shutil.rmtree(PROFIL_DIR, ignore_errors=True)
         connexion_manuelle(pw, identifiant, mot_de_passe)
 
+    # 1) Profil dédié (session déjà créée par --connexion)
+    if PROFIL_DIR.exists():
+        ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
+        holder["ctx"] = ctx
+        aller_accueil(page)
+        if detecter_verification(page):
+            raise VerificationRequise()
+        if est_connecte(page):
+            log("Session active : compte Instagram détecté (profil dédié).")
+            return page
+        log("Session du profil dédié expirée.")
+        ctx.close()
+        holder["ctx"] = None
+
+    # 2) Profil Brave existant (compte déjà connecté dans Brave) - processus recommandé
+    if brave_dir.exists() and not _brave_profile_verrouille(brave_dir):
+        log(f"Tentative d'utilisation du compte Instagram déjà connecté dans Brave ({brave_profile_dir})...")
+        try:
+            ctx, page = lancer_brave(pw, headless, user_data_dir=brave_dir, profile_directory=brave_profile_dir)
+            holder["ctx"] = ctx
+            aller_accueil(page)
+            if detecter_verification(page):
+                raise VerificationRequise()
+            if est_connecte(page):
+                log("Session active : compte Instagram trouvé dans Brave.")
+                return page
+            ctx.close()
+            holder["ctx"] = None
+            log("Aucun compte Instagram connecté trouvé dans le profil Brave par défaut.")
+        except SystemExit as e:
+            # profil verrouillé/inutilisable -> on enchaîne sur la connexion manuelle
+            holder["ctx"] = None
+            log(str(e))
+    elif brave_dir.exists():
+        log("Profil Brave détecté mais verrouillé (Brave ouvert). Fermez Brave pour le réutiliser, ou utilisez --connexion.")
+
+    # 3) Connexion manuelle (profil dédié)
+    connexion_manuelle(pw, identifiant, mot_de_passe)
     ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
     holder["ctx"] = ctx
     aller_accueil(page)
     if detecter_verification(page):
         raise VerificationRequise()
     if not est_connecte(page):
-        log("Aucun compte Instagram connecté dans le profil dédié.")
-        ctx.close()
-        holder["ctx"] = None
-        connexion_manuelle(pw, identifiant, mot_de_passe)
-        ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
-        holder["ctx"] = ctx
-        aller_accueil(page)
-        if detecter_verification(page):
-            raise VerificationRequise()
-        if not est_connecte(page):
-            raise SessionExpiree()
-    else:
-        log("Session active : compte Instagram détecté.")
+        raise SessionExpiree()
+    log("Session active : compte Instagram détecté.")
     return page
 
 
