@@ -92,11 +92,13 @@ TEXTES_POPUPS = [
     "Pas maintenant", "Plus tard", "Not now", "Not Now",                       # notifications, etc.
     "Refuser les cookies facultatifs", "Decline optional cookies",             # cookies
     "Autoriser uniquement les cookies essentiels", "Only allow essential cookies",
+    "Allow all cookies", "Autoriser tous les cookies",
+    "Allow essential and optional cookies", "Autoriser les cookies essentiels et optionnels",
 ]
 
 # Motifs d'URL / sélecteurs signalant une vérification de sécurité (on NE tente PAS de contourner)
 MOTIFS_URL_VERIF = ("/challenge", "/auth_platform", "/accounts/suspended",
-                    "/accounts/disabled", "/accounts/login/two_factor", "checkpoint")
+                    "/accounts/disabled", "/accounts/login/two_factor", "checkpoint", "recaptcha")
 SELECTEURS_VERIF = ('input[name="security_code"]', 'input[name="verificationCode"]',
                     'input[name="confirmationCode"]')
 
@@ -331,8 +333,16 @@ def est_connecte(page) -> bool:
         if any(x in url for x in ("/accounts/login", "/accounts/signup", "/accounts/onetap")):
             return False
         # Formulaire de connexion visible => non connecté
-        if page.locator('input[name="username"], input[name="password"]').count() > 0:
-            return False
+        if page.locator('input[name="username"], input[name="password"], input[name="email"], input[name="pass"]').count() > 0:
+            # peut exister caché; vérifier visibilité
+            for sel in ('input[name="username"]', 'input[name="password"]', 'input[name="email"]', 'input[name="pass"]'):
+                loc = page.locator(sel).first
+                if loc.count() > 0:
+                    try:
+                        if loc.is_visible():
+                            return False
+                    except PWError:
+                        return False
         # Indicateurs positifs d'une session active (nav / actions réservées aux connectés)
         indicateurs = [
             'a[href*="/direct/inbox"]',
@@ -344,6 +354,7 @@ def est_connecte(page) -> bool:
             'svg[aria-label="Messenger"]', 'svg[aria-label="Direct"]',
             'svg[aria-label="Notifications"]',
             'img[alt*="profile picture"]', 'img[alt*="photo de profil"]',
+            'span[role="link"] img[alt*="profile"]',
         ]
         for sel in indicateurs:
             if page.locator(sel).count() > 0:
@@ -413,7 +424,11 @@ def verifier_etat_page(page) -> None:
 def aller_accueil(page) -> None:
     page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
     try:
-        page.wait_for_selector('article, input[name="username"], a[href*="/direct/inbox"]', timeout=15000)
+        page.wait_for_selector(
+            'article, input[name="username"], input[name="email"], input[name="password"], '
+            'a[href*="/direct/inbox"], svg[aria-label="Home"], svg[aria-label="Accueil"]',
+            timeout=15000,
+        )
     except PWTimeout:
         pass
     page.wait_for_timeout(random.randint(2000, 3500))
@@ -421,14 +436,81 @@ def aller_accueil(page) -> None:
     page.wait_for_timeout(random.randint(500, 1200))
 
 
-def connexion_manuelle(pw) -> None:
-    """Ouvre Brave visible, demande une connexion manuelle, attend la validation, ferme proprement."""
+def remplir_login(page, identifiant: str, mot_de_passe: str) -> bool:
+    """Tente de remplir le formulaire de login Instagram. Retourne True si soumis."""
+    candidats_user = ['input[name="username"]', 'input[name="email"]', 'input[autocomplete="username"]', 'input[aria-label*="Mobile number"]', 'input[aria-label*="username"]']
+    candidats_pass = ['input[name="password"]', 'input[name="pass"]', 'input[type="password"]']
+    user = passw = None
+    for sel in candidats_user:
+        loc = page.locator(sel).first
+        if loc.count() > 0 and loc.is_visible():
+            user = loc
+            break
+    for sel in candidats_pass:
+        loc = page.locator(sel).first
+        if loc.count() > 0 and loc.is_visible():
+            passw = loc
+            break
+    if not user or not passw:
+        return False
+    user.click()
+    user.fill("")
+    user.type(identifiant, delay=random.randint(30, 90))
+    page.wait_for_timeout(random.randint(400, 900))
+    passw.click()
+    passw.fill("")
+    passw.type(mot_de_passe, delay=random.randint(30, 90))
+    page.wait_for_timeout(random.randint(500, 1200))
+    # bouton login
+    for sel in ('button[type="submit"]', 'div[role="button"]:has-text("Log in")', 'button:has-text("Log in")', 'button:has-text("Se connecter")'):
+        loc = page.locator(sel).first
+        if loc.count() > 0 and loc.is_visible():
+            try:
+                loc.click(timeout=5000)
+                return True
+            except PWError:
+                pass
+    try:
+        passw.press("Enter")
+        return True
+    except PWError:
+        return False
+
+
+def connexion_manuelle(pw, identifiant: str = "", mot_de_passe: str = "") -> None:
+    """Ouvre Brave visible, demande une connexion, attend la validation, ferme proprement."""
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise SystemExit("Connexion manuelle impossible : aucun affichage graphique détecté (SSH/serveur).\n"
                          "→ Connectez-vous une fois sur une machine avec écran, puis copiez ./instagram_profile ici.")
     ctx, page = lancer_brave(pw, headless=False)
     try:
         page.goto(BASE_URL + "/accounts/login/", wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(3000)
+        gerer_popups(page)
+        if identifiant and mot_de_passe:
+            log("Tentative de connexion automatique au compte Instagram...")
+            if remplir_login(page, identifiant, mot_de_passe):
+                page.wait_for_timeout(8000)
+                gerer_popups(page)
+                # gérer dialogs "save login / not now"
+                for _ in range(4):
+                    gerer_popups(page)
+                    try:
+                        for txt in ["Save info", "Enregistrer les informations", "Not now", "Pas maintenant"]:
+                            b = page.get_by_role("button", name=txt, exact=False)
+                            if b.count() > 0 and b.first.is_visible():
+                                b.first.click(timeout=1500)
+                                page.wait_for_timeout(1200)
+                    except PWError:
+                        pass
+                page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(4000)
+                gerer_popups(page)
+                if est_connecte(page):
+                    log("Connexion validée : compte Instagram connecté.")
+                    return
+                if detecter_verification(page):
+                    raise VerificationRequise()
         for _ in range(3):
             print("\n" + "=" * 60 + "\n CONNEXION MANUELLE REQUISE\n"
                   " Connectez-vous à votre compte Instagram dans l'onglet Brave qui vient de s'ouvrir.\n"
@@ -462,6 +544,8 @@ def ouvrir_session(pw, args, holder: dict):
     use_brave = bool(getattr(args, "use_brave_profile", False))
     user_data_dir = brave_user_data_dir_defaut() if use_brave else PROFIL_DIR
     profile_dir = getattr(args, "brave_profile_directory", "Default") if use_brave else None
+    identifiant = getattr(args, "username", "") or os.environ.get("IMH_USERNAME", "")
+    mot_de_passe = getattr(args, "password", "") or os.environ.get("IMH_PASSWORD", "")
 
     if use_brave:
         log(f"Utilisation du profil Brave existant : {user_data_dir} ({profile_dir})")
@@ -484,7 +568,7 @@ def ouvrir_session(pw, args, holder: dict):
     if args.connexion:
         log("--connexion : suppression du profil dédié existant.")
         shutil.rmtree(PROFIL_DIR, ignore_errors=True)
-        connexion_manuelle(pw)
+        connexion_manuelle(pw, identifiant, mot_de_passe)
 
     ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
     holder["ctx"] = ctx
@@ -495,7 +579,7 @@ def ouvrir_session(pw, args, holder: dict):
         log("Aucun compte Instagram connecté dans le profil dédié.")
         ctx.close()
         holder["ctx"] = None
-        connexion_manuelle(pw)
+        connexion_manuelle(pw, identifiant, mot_de_passe)
         ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
         holder["ctx"] = ctx
         aller_accueil(page)
@@ -642,6 +726,8 @@ def main() -> int:
     p.add_argument("--brave-profile-directory", default="Default",
                    help="nom du profil Brave à utiliser avec --use-brave-profile (défaut: Default)")
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer")
+    p.add_argument("--username", default="", help="identifiant Instagram (utilisé avec --connexion)")
+    p.add_argument("--password", default="", help="mot de passe Instagram (utilisé avec --connexion)")
     args = p.parse_args()
 
     # SIGTERM traité comme Ctrl+C → fermeture propre du navigateur
@@ -688,12 +774,20 @@ def main() -> int:
                         holder["ctx"].close()  # préserve le profil sans corruption
                 except Exception:
                     pass
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         motif = "interruption_utilisateur"
+    except SystemExit as e:
+        motif = "arret"
+        code = e.code if isinstance(e.code, int) else 1
+        if e.code:
+            log(str(e))
     finally:
         ETAT["fin"] = time.monotonic()
         ETAT["fini"] = True
-        sauver_stats(stats, motif, args.dry_run)
+        try:
+            sauver_stats(stats, motif, args.dry_run)
+        except Exception:
+            pass
         log(f"Terminé ({motif}) | Likes : {ETAT['likes']} | Scrolls : {ETAT['scrolls']} | "
             f"Durée : {fmt_duree(temps_ecoule())}")
     return code
