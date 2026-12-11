@@ -1,0 +1,12 @@
+# Profil Chromium (cookies de la session Instagram : NE JAMAIS versionner)
+instagram_profile/
+# Statistiques locales
+stats_instagram.json
+stats_instagram.json.*
+# Environnement et compilation
+.venv/
+__pycache__/
+build/
+dist/
+*.spec
+.deps_ok

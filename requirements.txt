@@ -1,0 +1,6 @@
+# Dépendances d'exécution
+playwright>=1.44
+playwright-stealth>=1.0.6   # camouflage (API v1 ou v2 gérée par main.py ; facultatif)
+
+# Dépendance de compilation (uniquement pour produire l'exécutable)
+pyinstaller>=6.0
