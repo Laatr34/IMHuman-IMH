@@ -282,12 +282,34 @@ def lancer_chromium(pw, headless: bool):
 # Détection de connexion / vérification de sécurité / pop-ups (fonctions séparées)
 # --------------------------------------------------------------------------- #
 def est_connecte(page) -> bool:
-    """Faux si Instagram redirige vers la page de connexion ou affiche le formulaire de login."""
+    """Vrai uniquement si une session Instagram connectée est détectée."""
     try:
-        if "/accounts/login" in page.url:
+        url = page.url.lower()
+        if any(x in url for x in ("/accounts/login", "/accounts/signup", "/accounts/onetap")):
             return False
-        # Sélecteur à valider sur l'interface réelle
-        return page.locator('input[name="username"]').count() == 0
+        # Formulaire de connexion visible => non connecté
+        if page.locator('input[name="username"], input[name="password"]').count() > 0:
+            return False
+        # Indicateurs positifs d'une session active (nav / actions réservées aux connectés)
+        indicateurs = [
+            'a[href*="/direct/inbox"]',
+            'a[href="/explore/"]',
+            'svg[aria-label="Home"]', 'svg[aria-label="Accueil"]',
+            'svg[aria-label="Search"]', 'svg[aria-label="Recherche"]',
+            'svg[aria-label="Explore"]', 'svg[aria-label="Découvrir"]',
+            'svg[aria-label="New post"]', 'svg[aria-label="Nouvelle publication"]',
+            'svg[aria-label="Messenger"]', 'svg[aria-label="Direct"]',
+            'svg[aria-label="Notifications"]',
+            'img[alt*="profile picture"]', 'img[alt*="photo de profil"]',
+        ]
+        for sel in indicateurs:
+            if page.locator(sel).count() > 0:
+                return True
+        # Feed visible sans formulaire de login : session probablement active
+        if page.url.rstrip("/").endswith("instagram.com") and page.locator("article").count() > 0:
+            return True
+        # Par défaut : non connecté (évite de lancer le bot sans compte réel)
+        return False
     except PWError:
         return False
 
@@ -298,6 +320,9 @@ def detecter_verification(page) -> bool:
         url = page.url.lower()
         if any(m in url for m in MOTIFS_URL_VERIF):
             return True
+        # Ne pas confondre la page de login normale avec une vérification
+        if "/accounts/login" in url:
+            return False
         # Sélecteurs à valider sur l'interface réelle
         return any(page.locator(s).count() > 0 for s in SELECTEURS_VERIF)
     except PWError:
@@ -345,11 +370,12 @@ def verifier_etat_page(page) -> None:
 def aller_accueil(page) -> None:
     page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
     try:
-        page.wait_for_selector('article, input[name="username"]', timeout=10000)
+        page.wait_for_selector('article, input[name="username"], a[href*="/direct/inbox"]', timeout=15000)
     except PWTimeout:
         pass
-    page.wait_for_timeout(random.randint(1500, 3000))
+    page.wait_for_timeout(random.randint(2000, 3500))
     gerer_popups(page)
+    page.wait_for_timeout(random.randint(500, 1200))
 
 
 def connexion_manuelle(pw) -> None:
@@ -369,11 +395,16 @@ def connexion_manuelle(pw) -> None:
             except EOFError:
                 raise SystemExit("Entrée standard indisponible : lancez le programme depuis un terminal.")
             page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(2500)
+            try:
+                page.wait_for_selector('article, a[href*="/direct/inbox"]', timeout=15000)
+            except PWTimeout:
+                pass
+            page.wait_for_timeout(3000)
+            gerer_popups(page)
             if est_connecte(page):
-                log("Connexion validée.")
+                log("Connexion validée : compte Instagram connecté.")
                 return
-            print("Connexion non détectée, réessayez.", flush=True)
+            print("Connexion non détectée. Vérifiez que vous êtes bien connecté au fil, puis réessayez.", flush=True)
         raise SystemExit("Connexion non validée après 3 tentatives.")
     finally:
         try:
@@ -396,7 +427,7 @@ def ouvrir_session(pw, args, holder: dict):
     if detecter_verification(page):
         raise VerificationRequise()
     if not est_connecte(page):
-        log("Session absente ou expirée.")
+        log("Aucun compte Instagram connecté dans ce profil.")
         ctx.close()
         holder["ctx"] = None
         connexion_manuelle(pw)
@@ -408,7 +439,7 @@ def ouvrir_session(pw, args, holder: dict):
         if not est_connecte(page):
             raise SessionExpiree()
     else:
-        log("Session active.")
+        log("Session active : compte Instagram détecté.")
     return page
 
 
