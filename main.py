@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+IMHuman — prototype de navigation « humaine » sur le fil Instagram d'un COMPTE DE TEST.
+
+- Défile le fil d'accueil (/) par petits incréments irréguliers, avec des pauses de 3 à 10 s.
+- Aime aléatoirement ~20-30 % des publications rencontrées (jamais toutes).
+- Ne commente pas, ne publie pas, ne s'abonne pas (aucun code de ce type dans ce fichier).
+- S'arrête proprement : durée aléatoire 15-25 min, 15-20 likes, plafond quotidien,
+  vérification de sécurité Instagram (arrêt immédiat), Ctrl+C.
+- Objectif prioritaire : RAM < 500 Mo (options Chromium sobres, rechargement périodique,
+  aucun historique de posts en mémoire, panneau Tkinter minimal).
+
+À utiliser UNIQUEMENT avec un compte de test dédié (profil ./instagram_profile).
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import sys
+import threading
+import time
+from datetime import date, datetime
+from pathlib import Path
+
+# Exécutable PyInstaller : Chromium est embarqué dans le paquet playwright
+# (installé avec PLAYWRIGHT_BROWSERS_PATH=0, voir README.md). Doit être défini AVANT l'import.
+if getattr(sys, "frozen", False):
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
+
+from playwright.sync_api import Error as PWError
+from playwright.sync_api import TimeoutError as PWTimeout
+from playwright.sync_api import sync_playwright
+
+# --------------------------------------------------------------------------- #
+# Constantes modifiables
+# --------------------------------------------------------------------------- #
+BASE_URL = "https://www.instagram.com"
+PROFIL_DIR = Path("./instagram_profile")      # session persistante (cookies)
+STATS_FILE = Path("./stats_instagram.json")   # historique + compteur quotidien
+
+# Plafond quotidien GLOBAL de likes (modifiable).
+# Justification : un utilisateur réel aime typiquement quelques dizaines de posts par jour ;
+# 40 = environ 2 sessions de 15-20 likes. C'est assez bas pour rester discret et limiter le
+# risque de blocage d'action du compte de test, tout en laissant une activité utile.
+PLAFOND_QUOTIDIEN = 40
+
+TAUX_LIKE = (0.20, 0.30)          # fraction de posts aimés (tirée une fois par session)
+DUREE_MAX_MIN = (15, 25)          # arrêt automatique après X minutes (aléatoire)
+CIBLE_LIKES = (15, 20)            # arrêt dès N likes (aléatoire, fixé au démarrage)
+PAUSE_LECTURE = (3.0, 10.0)       # secondes entre deux défilements
+RELOAD_TOUTES_S = 10 * 60         # page.reload() toutes les 10 min pour vider le DOM
+VIEWPORT = {"width": 1024, "height": 768}
+BLOQUER_MEDIAS = True             # n'autorise pas le chargement des vidéos/audio (économie de RAM)
+
+# Arguments Chromium orientés faible consommation mémoire / camouflage
+ARGS_CHROMIUM = [
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--mute-audio",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-blink-features=AutomationControlled",  # masque navigator.webdriver
+    "--disable-software-rasterizer",
+    "--js-flags=--max-old-space-size=256",            # plafonne le tas JS V8
+    "--disk-cache-size=1",                            # cache disque minimal
+    "--no-first-run",
+    "--no-default-browser-check",
+]
+if hasattr(os, "geteuid") and os.geteuid() == 0:
+    ARGS_CHROMIUM.append("--no-sandbox")              # nécessaire si lancé en root
+
+# --------------------------------------------------------------------------- #
+# Table des libellés aria-label par langue (français + anglais minimum)
+# Chaque entrée liste les variantes d'apostrophe (’ typographique et ').
+# --------------------------------------------------------------------------- #
+LIBELLES = {
+    "fr": {
+        "like": ["J’aime", "J'aime"],
+        "unlike": ["Je n’aime plus", "Je n'aime plus"],
+    },
+    "en": {
+        "like": ["Like"],
+        "unlike": ["Unlike"],
+    },
+}
+
+# Boutons de pop-ups à refuser/fermer (toutes langues confondues, texte exact, insensible à la casse).
+# On ne clique QUE sur des refus/reports : jamais « Autoriser », « Activer », « S'abonner », etc.
+TEXTES_POPUPS = [
+    "Pas maintenant", "Plus tard", "Not now", "Not Now",                       # notifications, etc.
+    "Refuser les cookies facultatifs", "Decline optional cookies",             # cookies
+    "Autoriser uniquement les cookies essentiels", "Only allow essential cookies",
+]
+
+# Motifs d'URL / sélecteurs signalant une vérification de sécurité (on NE tente PAS de contourner)
+MOTIFS_URL_VERIF = ("/challenge", "/auth_platform", "/accounts/suspended",
+                    "/accounts/disabled", "/accounts/login/two_factor", "checkpoint")
+SELECTEURS_VERIF = ('input[name="security_code"]', 'input[name="verificationCode"]',
+                    'input[name="confirmationCode"]')
+
+# --------------------------------------------------------------------------- #
+# État partagé minimal (seuls compteurs conservés en mémoire)
+# --------------------------------------------------------------------------- #
+ETAT = {"likes": 0, "scrolls": 0, "debut": time.monotonic(), "fin": None, "fini": False}
+
+
+class VerificationRequise(Exception):
+    """Instagram demande un code / un défi de sécurité : arrêt immédiat."""
+
+
+class SessionExpiree(Exception):
+    """La session n'est plus connectée."""
+
+
+# --------------------------------------------------------------------------- #
+# Utilitaires
+# --------------------------------------------------------------------------- #
+def temps_ecoule() -> float:
+    return (ETAT["fin"] or time.monotonic()) - ETAT["debut"]
+
+
+def fmt_duree(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 60:02d}m{sec % 60:02d}s"
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def log_progression() -> None:
+    """Format exigé : [HH:MM:SS] Scroll... | Likes effectués : N | Temps écoulé : MMmSSs"""
+    log(f"Scroll... | Likes effectués : {ETAT['likes']} | Temps écoulé : {fmt_duree(temps_ecoule())}")
+
+
+def selecteur_aria(libelles: list, racine: str = "") -> str:
+    """Construit un sélecteur CSS pour le bouton cliquable contenant un svg à aria-label donné."""
+    parts = []
+    for lib in libelles:
+        svg = f'svg[aria-label="{lib}"]'
+        parts.append(f'[role="button"]:has({svg})')
+        parts.append(f'button:has({svg})')
+    return ", ".join(parts)
+
+
+def selecteur_icone(libelles: list) -> str:
+    return ", ".join(f'svg[aria-label="{lib}"]' for lib in libelles)
+
+
+# --------------------------------------------------------------------------- #
+# Statistiques JSON (écrites UNIQUEMENT en fin de session)
+# --------------------------------------------------------------------------- #
+def charger_stats() -> dict:
+    vide = {"quotidien": {"date": "", "likes": 0}, "historique": []}
+    if not STATS_FILE.exists():
+        return vide
+    try:
+        data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        data.setdefault("quotidien", vide["quotidien"])
+        data.setdefault("historique", [])
+        return data
+    except (json.JSONDecodeError, OSError):
+        # Fichier corrompu : on le conserve en .bak plutôt que de perdre l'historique
+        try:
+            shutil.copy(STATS_FILE, STATS_FILE.with_suffix(".json.bak"))
+        except OSError:
+            pass
+        return vide
+
+
+def likes_du_jour(stats: dict) -> int:
+    q = stats["quotidien"]
+    return q["likes"] if q.get("date") == date.today().isoformat() else 0
+
+
+def sauver_stats(stats: dict, motif: str, dry_run: bool) -> None:
+    """Ajoute la session à l'historique (sans l'écraser) et met à jour le plafond quotidien."""
+    today = date.today().isoformat()
+    if not dry_run:
+        stats["quotidien"] = {"date": today, "likes": likes_du_jour(stats) + ETAT["likes"]}
+    stats["historique"].append({
+        "date": datetime.now().isoformat(timespec="seconds"),
+        "likes": ETAT["likes"],
+        "duree_s": int(temps_ecoule()),
+        "scrolls": ETAT["scrolls"],
+        "dry_run": dry_run,
+        "motif_arret": motif,
+    })
+    tmp = STATS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, STATS_FILE)  # écriture atomique : pas de fichier à moitié écrit
+    log(f"Statistiques enregistrées dans {STATS_FILE}")
+
+
+# --------------------------------------------------------------------------- #
+# Panneau Tkinter (facultatif, minimal)
+# --------------------------------------------------------------------------- #
+def lancer_panel() -> None:
+    """Fenêtre minimale (3 libellés) dans un thread dédié ; tout appel Tk reste dans ce thread."""
+    def run():
+        try:
+            import tkinter as tk
+        except ImportError:
+            log("Tkinter indisponible (installer python3-tk / tk) : panneau désactivé.")
+            return
+        try:
+            root = tk.Tk()
+        except Exception as e:  # pas d'affichage (SSH sans X) par ex.
+            log(f"Panneau impossible (pas d'affichage ?) : {e}")
+            return
+        root.title("IMHuman")
+        root.geometry("250x110")
+        root.resizable(False, False)
+        txt = tk.StringVar()
+        tk.Label(root, textvariable=txt, justify="left", font=("TkDefaultFont", 11)).pack(padx=12, pady=12)
+
+        def maj():
+            fin = " (terminé)" if ETAT["fini"] else ""
+            txt.set(f"Likes effectués : {ETAT['likes']}\n"
+                    f"Temps écoulé : {fmt_duree(temps_ecoule())}\n"
+                    f"Scrolls : {ETAT['scrolls']}{fin}")
+            root.after(1000, maj)
+        maj()
+        root.mainloop()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- #
+# Lancement de Chromium
+# --------------------------------------------------------------------------- #
+JS_WEBDRIVER = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+
+
+def appliquer_stealth(ctx, page) -> None:
+    """playwright-stealth si disponible (API v2 puis v1) ; sinon les arguments de lancement suffisent."""
+    ctx.add_init_script(JS_WEBDRIVER)
+    try:
+        from playwright_stealth import Stealth  # API v2
+        Stealth().apply_stealth_sync(ctx)
+        return
+    except ImportError:
+        pass
+    except Exception as e:
+        log(f"playwright-stealth (v2) ignoré : {e}")
+    try:
+        from playwright_stealth import stealth_sync  # API v1
+        stealth_sync(page)
+    except ImportError:
+        log("playwright-stealth absent : camouflage par arguments de lancement uniquement.")
+    except Exception as e:
+        log(f"playwright-stealth (v1) ignoré : {e}")
+
+
+def lancer_chromium(pw, headless: bool):
+    """Ouvre le contexte persistant (cookies conservés dans ./instagram_profile)."""
+    try:
+        ctx = pw.chromium.launch_persistent_context(
+            str(PROFIL_DIR),
+            headless=headless,
+            viewport=VIEWPORT,
+            args=ARGS_CHROMIUM,
+            ignore_default_args=["--enable-automation"],
+        )
+    except PWError as e:
+        raise SystemExit(f"Impossible de lancer Chromium : {e}\n"
+                         "→ Avez-vous exécuté « playwright install chromium » (voir README.md / lancer.sh) ?")
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    appliquer_stealth(ctx, page)
+    if BLOQUER_MEDIAS:
+        ctx.route("**/*", lambda r: r.abort() if r.request.resource_type == "media" else r.continue_())
+    page.set_default_timeout(15000)
+    return ctx, page
+
+
+# --------------------------------------------------------------------------- #
+# Détection de connexion / vérification de sécurité / pop-ups (fonctions séparées)
+# --------------------------------------------------------------------------- #
+def est_connecte(page) -> bool:
+    """Faux si Instagram redirige vers la page de connexion ou affiche le formulaire de login."""
+    try:
+        if "/accounts/login" in page.url:
+            return False
+        # Sélecteur à valider sur l'interface réelle
+        return page.locator('input[name="username"]').count() == 0
+    except PWError:
+        return False
+
+
+def detecter_verification(page) -> bool:
+    """Vrai si Instagram demande un code e-mail / un défi de sécurité (non contournable)."""
+    try:
+        url = page.url.lower()
+        if any(m in url for m in MOTIFS_URL_VERIF):
+            return True
+        # Sélecteurs à valider sur l'interface réelle
+        return any(page.locator(s).count() > 0 for s in SELECTEURS_VERIF)
+    except PWError:
+        return False
+
+
+def gerer_popups(page) -> None:
+    """Ferme les pop-ups courants (notifications, cookies) ; sans effet ni attente s'il n'y en a pas."""
+    # Libellés des boutons à valider sur l'interface réelle
+    motif = re.compile("^(" + "|".join(re.escape(t) for t in TEXTES_POPUPS) + ")$", re.I)
+    try:
+        bouton = page.get_by_role("button", name=motif)
+        if bouton.count() > 0:
+            bouton.first.click(timeout=2000)
+            log("Pop-up fermé.")
+            page.wait_for_timeout(random.randint(500, 1200))
+    except PWError:
+        pass  # pop-up disparu entre-temps : on ignore
+
+
+def detecter_langue(page) -> str:
+    """Langue de l'interface via <html lang>, sinon par sondage des aria-label connus."""
+    try:
+        lang = (page.evaluate("document.documentElement.lang") or "")[:2].lower()
+        if lang in LIBELLES:
+            return lang
+        for code, lib in LIBELLES.items():  # sondage de secours (sélecteur à valider)
+            if page.locator(selecteur_icone(lib["like"] + lib["unlike"])).count() > 0:
+                return code
+    except PWError:
+        pass
+    return "en"
+
+
+def verifier_etat_page(page) -> None:
+    if detecter_verification(page):
+        raise VerificationRequise()
+    if not est_connecte(page):
+        raise SessionExpiree()
+
+
+# --------------------------------------------------------------------------- #
+# Connexion
+# --------------------------------------------------------------------------- #
+def aller_accueil(page) -> None:
+    page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
+    try:
+        page.wait_for_selector('article, input[name="username"]', timeout=10000)
+    except PWTimeout:
+        pass
+    page.wait_for_timeout(random.randint(1500, 3000))
+    gerer_popups(page)
+
+
+def connexion_manuelle(pw) -> None:
+    """Ouvre Chromium visible, demande une connexion manuelle, attend la validation, ferme proprement."""
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise SystemExit("Connexion manuelle impossible : aucun affichage graphique détecté (SSH/serveur).\n"
+                         "→ Connectez-vous une fois sur une machine avec écran, puis copiez ./instagram_profile ici.")
+    ctx, page = lancer_chromium(pw, headless=False)
+    try:
+        page.goto(BASE_URL + "/accounts/login/", wait_until="domcontentloaded", timeout=45000)
+        for _ in range(3):
+            print("\n" + "=" * 60 + "\n CONNEXION MANUELLE REQUISE\n"
+                  " Connectez-vous au COMPTE DE TEST dans la fenêtre Chromium qui vient de s'ouvrir.\n"
+                  " Une fois sur le fil d'actualité, revenez ici et appuyez sur Entrée.\n" + "=" * 60, flush=True)
+            try:
+                input()
+            except EOFError:
+                raise SystemExit("Entrée standard indisponible : lancez le programme depuis un terminal.")
+            page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(2500)
+            if est_connecte(page):
+                log("Connexion validée.")
+                return
+            print("Connexion non détectée, réessayez.", flush=True)
+        raise SystemExit("Connexion non validée après 3 tentatives.")
+    finally:
+        try:
+            ctx.close()  # fermeture propre : cookies écrits sur disque
+        except PWError:
+            pass
+
+
+def ouvrir_session(pw, args, holder: dict):
+    """Vérifie la session en invisible ; si absente/expirée → connexion manuelle puis relance invisible."""
+    headless = not args.show_window
+    if args.connexion:
+        log("--connexion : suppression du profil existant.")
+        shutil.rmtree(PROFIL_DIR, ignore_errors=True)
+        connexion_manuelle(pw)
+
+    ctx, page = lancer_chromium(pw, headless)
+    holder["ctx"] = ctx
+    aller_accueil(page)
+    if detecter_verification(page):
+        raise VerificationRequise()
+    if not est_connecte(page):
+        log("Session absente ou expirée.")
+        ctx.close()
+        holder["ctx"] = None
+        connexion_manuelle(pw)
+        ctx, page = lancer_chromium(pw, headless)
+        holder["ctx"] = ctx
+        aller_accueil(page)
+        if detecter_verification(page):
+            raise VerificationRequise()
+        if not est_connecte(page):
+            raise SessionExpiree()
+    else:
+        log("Session active.")
+    return page
+
+
+# --------------------------------------------------------------------------- #
+# Défilement et likes
+# --------------------------------------------------------------------------- #
+def defiler_un_peu(page) -> None:
+    """Petits incréments de molette (60-140 px), avec micro-pauses ; rarement un léger retour en arrière."""
+    page.mouse.move(random.randint(300, 700), random.randint(250, 500))
+    total = random.randint(250, 650)
+    fait = 0
+    while fait < total:
+        pas = random.randint(60, 140)
+        page.mouse.wheel(0, pas)
+        fait += pas
+        page.wait_for_timeout(random.randint(30, 140))
+    if random.random() < 0.04:  # geste humain occasionnel
+        page.mouse.wheel(0, -random.randint(40, 120))
+
+
+# Marque (dans le DOM, pas en mémoire Python) le premier post non traité traversant la zone centrale.
+JS_MARQUER_POST = """
+() => {
+  const vh = window.innerHeight;
+  for (const a of document.querySelectorAll('article:not([data-imh])')) {
+    const r = a.getBoundingClientRect();
+    if (r.top < vh * 0.65 && r.bottom > vh * 0.35) { a.dataset.imh = 'en-cours'; return true; }
+  }
+  return false;
+}
+"""
+JS_TERMINER_POST = "() => document.querySelectorAll('[data-imh=en-cours]').forEach(e => e.dataset.imh = 'fait')"
+
+
+def tenter_like(page, post, libs: dict, dry_run: bool) -> str:
+    """
+    Retourne 'aime' | 'simule' | 'deja' | 'echec'.
+    Bouton introuvable ou état illisible → UNE nouvelle tentative, puis abandon (post suivant).
+    """
+    # SÉLECTEURS NON VALIDÉS sur l'interface Instagram réelle (basés sur aria-label du svg du cœur).
+    sel_like = selecteur_aria(libs["like"])
+    sel_unlike = selecteur_icone(libs["unlike"])  # NON VALIDÉ : icône « déjà aimé »
+    a_clique = False
+    for essai in (1, 2):
+        try:
+            if post.locator(sel_unlike).count() > 0:
+                return "aime" if a_clique else "deja"  # jamais de re-clic sur un post déjà aimé
+            bouton = post.locator(sel_like).first
+            if bouton.count() > 0:
+                if dry_run:
+                    log("[DRY-RUN] Like simulé (aucune action effectuée).")
+                    return "simule"
+                bouton.hover(timeout=3000)
+                page.wait_for_timeout(random.randint(200, 700))
+                bouton.click(timeout=4000)
+                a_clique = True
+                post.locator(sel_unlike).first.wait_for(timeout=3000)  # vérifie le changement d'état
+                return "aime"
+        except (PWTimeout, PWError):
+            pass  # bouton illisible / pas de changement d'état → on retente une fois
+        if essai == 1:
+            time.sleep(random.uniform(1.0, 2.0))
+    return "aime" if a_clique and post.locator(sel_unlike).count() > 0 else "echec"
+
+
+def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: int) -> None:
+    for _ in range(2):  # au plus 2 posts par cycle de défilement
+        if ETAT["likes"] >= cible:
+            return
+        if not page.evaluate(JS_MARQUER_POST):
+            return
+        post = page.locator('article[data-imh="en-cours"]').first
+        try:
+            if random.random() < taux:
+                res = tenter_like(page, post, libs, dry_run)
+                if res in ("aime", "simule"):
+                    ETAT["likes"] += 1
+                    log(f"Like {'simulé' if res == 'simule' else 'effectué'} ({ETAT['likes']}/{cible}).")
+                elif res == "echec":
+                    log("Bouton like introuvable/illisible après 2 essais : post suivant.")
+                page.wait_for_timeout(random.randint(800, 2500))
+        finally:
+            page.evaluate(JS_TERMINER_POST)
+
+
+def boucle_principale(page, args, cible: int, duree_max: int) -> str:
+    taux = random.uniform(*TAUX_LIKE)
+    libs = LIBELLES[detecter_langue(page)]
+    log(f"Objectif : {cible} likes max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}"
+        f"{' [DRY-RUN]' if args.dry_run else ''}.")
+    dernier_reload = time.monotonic()
+    while True:
+        if temps_ecoule() >= duree_max:
+            return "duree_max_atteinte"
+        if ETAT["likes"] >= cible:
+            return "objectif_likes_atteint"
+        verifier_etat_page(page)
+        gerer_popups(page)
+        defiler_un_peu(page)
+        ETAT["scrolls"] += 1
+        log_progression()
+        traiter_posts_visibles(page, libs, taux, args.dry_run, cible)
+        time.sleep(random.uniform(*PAUSE_LECTURE))  # « lecture »
+        if time.monotonic() - dernier_reload >= RELOAD_TOUTES_S:
+            log("Rechargement périodique (libère la mémoire du DOM).")
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_timeout(random.randint(2000, 3500))
+            dernier_reload = time.monotonic()
+            verifier_etat_page(page)
+            libs = LIBELLES[detecter_langue(page)]
+
+
+# --------------------------------------------------------------------------- #
+# Programme principal
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    p = argparse.ArgumentParser(description="Navigation automatique sur le fil Instagram d'un compte de TEST.")
+    p.add_argument("--show-window", action="store_true", help="affiche la fenêtre Chromium (headless=False)")
+    p.add_argument("--panel", action="store_true", help="petit tableau de bord Tkinter")
+    p.add_argument("--connexion", action="store_true", help="efface le profil et force une connexion manuelle")
+    p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer")
+    args = p.parse_args()
+
+    # SIGTERM traité comme Ctrl+C → fermeture propre du navigateur
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+
+    stats = charger_stats()
+    restant = PLAFOND_QUOTIDIEN - likes_du_jour(stats)
+    if restant <= 0 and not args.dry_run:
+        log(f"Plafond quotidien atteint ({PLAFOND_QUOTIDIEN} likes) : aucune action aujourd'hui.")
+        return 0
+    cible = random.randint(*CIBLE_LIKES)
+    if not args.dry_run:
+        cible = min(cible, restant)
+    duree_max = random.randint(DUREE_MAX_MIN[0] * 60, DUREE_MAX_MIN[1] * 60)
+
+    if args.panel:
+        lancer_panel()
+
+    ETAT["debut"] = time.monotonic()
+    motif, code = "inconnu", 0
+    holder = {"ctx": None}
+    try:
+        with sync_playwright() as pw:
+            try:
+                page = ouvrir_session(pw, args, holder)
+                motif = boucle_principale(page, args, cible, duree_max)
+            except VerificationRequise:
+                motif, code = "verification_securite", 2
+                print("\n" + "!" * 60 + "\n VÉRIFICATION DE SÉCURITÉ INSTAGRAM DÉTECTÉE.\n"
+                      " Une validation MANUELLE est requise (depuis un téléphone ou un autre appareil).\n"
+                      " Session arrêtée immédiatement ; aucun contournement n'est tenté.\n" + "!" * 60, flush=True)
+            except SessionExpiree:
+                motif, code = "session_expiree", 3
+                log("Session non connectée. Relancez avec --connexion.")
+            except KeyboardInterrupt:
+                motif = "interruption_utilisateur"
+                log("Interruption (Ctrl+C) : fermeture propre du navigateur…")
+            except PWError as e:
+                motif, code = "erreur_playwright", 1
+                log(f"Erreur Playwright : {str(e).splitlines()[0]}")
+            finally:
+                try:
+                    if holder["ctx"]:
+                        holder["ctx"].close()  # préserve le profil sans corruption
+                except Exception:
+                    pass
+    except KeyboardInterrupt:
+        motif = "interruption_utilisateur"
+    finally:
+        ETAT["fin"] = time.monotonic()
+        ETAT["fini"] = True
+        sauver_stats(stats, motif, args.dry_run)
+        log(f"Terminé ({motif}) | Likes : {ETAT['likes']} | Scrolls : {ETAT['scrolls']} | "
+            f"Durée : {fmt_duree(temps_ecoule())}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
