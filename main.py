@@ -434,106 +434,13 @@ def aller_accueil(page) -> None:
     page.wait_for_timeout(random.randint(500, 1200))
 
 
-def remplir_login(page, identifiant: str, mot_de_passe: str) -> bool:
-    """Tente de remplir le formulaire de login Instagram. Retourne True si soumis."""
-    candidats_user = ['input[name="username"]', 'input[name="email"]', 'input[autocomplete="username"]', 'input[aria-label*="Mobile number"]', 'input[aria-label*="username"]']
-    candidats_pass = ['input[name="password"]', 'input[name="pass"]', 'input[type="password"]']
-    user = passw = None
-    for sel in candidats_user:
-        loc = page.locator(sel).first
-        if loc.count() > 0 and loc.is_visible():
-            user = loc
-            break
-    for sel in candidats_pass:
-        loc = page.locator(sel).first
-        if loc.count() > 0 and loc.is_visible():
-            passw = loc
-            break
-    if not user or not passw:
-        return False
-    user.click()
-    user.fill("")
-    user.type(identifiant, delay=random.randint(30, 90))
-    page.wait_for_timeout(random.randint(400, 900))
-    passw.click()
-    passw.fill("")
-    passw.type(mot_de_passe, delay=random.randint(30, 90))
-    page.wait_for_timeout(random.randint(500, 1200))
-    # bouton login
-    for sel in ('button[type="submit"]', 'div[role="button"]:has-text("Log in")', 'button:has-text("Log in")', 'button:has-text("Se connecter")'):
-        loc = page.locator(sel).first
-        if loc.count() > 0 and loc.is_visible():
-            try:
-                loc.click(timeout=5000)
-                return True
-            except PWError:
-                pass
-    try:
-        passw.press("Enter")
-        return True
-    except PWError:
-        return False
-
-
-def connexion_manuelle(pw, identifiant: str = "", mot_de_passe: str = "") -> None:
-    """Ouvre Brave visible, demande une connexion, attend la validation, ferme proprement."""
-    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        raise SystemExit("Connexion manuelle impossible : aucun affichage graphique détecté (SSH/serveur).\n"
-                         "→ Connectez-vous une fois sur une machine avec écran, puis copiez ./instagram_profile ici.")
-    ctx, page = lancer_brave(pw, headless=False)
-    try:
-        page.goto(BASE_URL + "/accounts/login/", wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(3000)
-        gerer_popups(page)
-        if identifiant and mot_de_passe:
-            log("Tentative de connexion automatique au compte Instagram...")
-            if remplir_login(page, identifiant, mot_de_passe):
-                page.wait_for_timeout(8000)
-                gerer_popups(page)
-                # gérer dialogs "save login / not now"
-                for _ in range(4):
-                    gerer_popups(page)
-                    try:
-                        for txt in ["Save info", "Enregistrer les informations", "Not now", "Pas maintenant"]:
-                            b = page.get_by_role("button", name=txt, exact=False)
-                            if b.count() > 0 and b.first.is_visible():
-                                b.first.click(timeout=1500)
-                                page.wait_for_timeout(1200)
-                    except PWError:
-                        pass
-                page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
-                page.wait_for_timeout(4000)
-                gerer_popups(page)
-                if est_connecte(page):
-                    log("Connexion validée : compte Instagram connecté.")
-                    return
-                if detecter_verification(page):
-                    raise VerificationRequise()
-        for _ in range(3):
-            print("\n" + "=" * 60 + "\n CONNEXION MANUELLE REQUISE\n"
-                  " Connectez-vous à votre compte Instagram dans l'onglet Brave qui vient de s'ouvrir.\n"
-                  " Une fois sur le fil d'actualité, revenez ici et appuyez sur Entrée.\n" + "=" * 60, flush=True)
-            try:
-                input()
-            except EOFError:
-                raise SystemExit("Entrée standard indisponible : lancez le programme depuis un terminal.")
-            page.goto(BASE_URL + "/", wait_until="domcontentloaded", timeout=45000)
-            try:
-                page.wait_for_selector('article, a[href*="/direct/inbox"]', timeout=15000)
-            except PWTimeout:
-                pass
-            page.wait_for_timeout(3000)
-            gerer_popups(page)
-            if est_connecte(page):
-                log("Connexion validée : compte Instagram connecté.")
-                return
-            print("Connexion non détectée. Vérifiez que vous êtes bien connecté au fil, puis réessayez.", flush=True)
-        raise SystemExit("Connexion non validée après 3 tentatives.")
-    finally:
-        try:
-            ctx.close()  # fermeture propre : cookies écrits sur disque
-        except PWError:
-            pass
+def demander_connexion_manuelle() -> None:
+    """Demande à l'utilisateur de connecter Instagram dans Brave (sans ouvrir de navigateur)."""
+    raise SystemExit(
+        "Aucun compte Instagram connecté trouvé.\n"
+        "→ Ouvrez Brave manuellement, connectez-vous à votre compte Instagram, puis fermez Brave.\n"
+        "→ Relancez ensuite l'application : ./lancer.sh"
+    )
 
 
 def _brave_profile_verrouille(user_data_dir: Path) -> bool:
@@ -545,84 +452,31 @@ def _brave_profile_verrouille(user_data_dir: Path) -> bool:
 
 
 def ouvrir_session(pw, args, holder: dict):
-    """Vérifie la session ; privilégie le profil Brave existant si déjà connecté."""
+    """Utilise la session Instagram déjà connectée dans Brave ; n'ouvre jamais de page de login."""
     headless = not args.show_window
-    use_brave = bool(getattr(args, "use_brave_profile", False))
-    identifiant = getattr(args, "username", "") or os.environ.get("IMH_USERNAME", "")
-    mot_de_passe = getattr(args, "password", "") or os.environ.get("IMH_PASSWORD", "")
-
     brave_dir = brave_user_data_dir_defaut()
     brave_profile_dir = getattr(args, "brave_profile_directory", "Default") or "Default"
 
-    if use_brave:
-        log(f"Utilisation du profil Brave existant : {brave_dir} ({brave_profile_dir})")
-        ctx, page = lancer_brave(pw, headless, user_data_dir=brave_dir, profile_directory=brave_profile_dir)
-        holder["ctx"] = ctx
-        aller_accueil(page)
-        if detecter_verification(page):
-            raise VerificationRequise()
-        if not est_connecte(page):
-            ctx.close()
-            holder["ctx"] = None
-            raise SystemExit(
-                "Aucun compte Instagram connecté dans ce profil Brave.\n"
-                "→ Connectez-vous à Instagram dans Brave, fermez Brave, puis relancez ;\n"
-                "  ou utilisez --connexion pour créer une session dans le profil dédié."
-            )
-        log("Session active : compte Instagram détecté dans Brave.")
-        return page
+    if not brave_dir.exists():
+        demander_connexion_manuelle()
 
-    if args.connexion:
-        log("--connexion : suppression du profil dédié existant.")
-        shutil.rmtree(PROFIL_DIR, ignore_errors=True)
-        connexion_manuelle(pw, identifiant, mot_de_passe)
+    if _brave_profile_verrouille(brave_dir):
+        raise SystemExit(
+            "Le profil Brave est ouvert/verrouillé.\n"
+            "→ Fermez complètement Brave, puis relancez l'application."
+        )
 
-    # 1) Profil dédié (session déjà créée par --connexion)
-    if PROFIL_DIR.exists():
-        ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
-        holder["ctx"] = ctx
-        aller_accueil(page)
-        if detecter_verification(page):
-            raise VerificationRequise()
-        if est_connecte(page):
-            log("Session active : compte Instagram détecté (profil dédié).")
-            return page
-        log("Session du profil dédié expirée.")
-        ctx.close()
-        holder["ctx"] = None
-
-    # 2) Profil Brave existant (compte déjà connecté dans Brave) - processus recommandé
-    if brave_dir.exists() and not _brave_profile_verrouille(brave_dir):
-        log(f"Tentative d'utilisation du compte Instagram déjà connecté dans Brave ({brave_profile_dir})...")
-        try:
-            ctx, page = lancer_brave(pw, headless, user_data_dir=brave_dir, profile_directory=brave_profile_dir)
-            holder["ctx"] = ctx
-            aller_accueil(page)
-            if detecter_verification(page):
-                raise VerificationRequise()
-            if est_connecte(page):
-                log("Session active : compte Instagram trouvé dans Brave.")
-                return page
-            ctx.close()
-            holder["ctx"] = None
-            log("Aucun compte Instagram connecté trouvé dans le profil Brave par défaut.")
-        except SystemExit as e:
-            # profil verrouillé/inutilisable -> on enchaîne sur la connexion manuelle
-            holder["ctx"] = None
-            log(str(e))
-    elif brave_dir.exists():
-        log("Profil Brave détecté mais verrouillé (Brave ouvert). Fermez Brave pour le réutiliser, ou utilisez --connexion.")
-
-    # 3) Connexion manuelle (profil dédié)
-    connexion_manuelle(pw, identifiant, mot_de_passe)
-    ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
+    log(f"Recherche du compte Instagram connecté dans Brave ({brave_profile_dir})...")
+    ctx, page = lancer_brave(pw, headless, user_data_dir=brave_dir, profile_directory=brave_profile_dir)
     holder["ctx"] = ctx
     aller_accueil(page)
     if detecter_verification(page):
         raise VerificationRequise()
     if not est_connecte(page):
-        raise SessionExpiree()
-    log("Session active : compte Instagram détecté.")
+        ctx.close()
+        holder["ctx"] = None
+        demander_connexion_manuelle()
+    log("Session active : compte Instagram trouvé dans Brave.")
     return page
 
 
@@ -740,28 +594,25 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
 # --------------------------------------------------------------------------- #
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="IMHuman — navigation automatique du fil Instagram d'un compte réel (Brave).",
+        description="IMHuman — navigation automatique du fil Instagram avec le compte déjà connecté dans Brave.",
         epilog=(
-            "Exemples:\n"
-            "  ./lancer.sh --connexion                 connexion dans le profil dédié\n"
-            "  ./lancer.sh --use-brave-profile         utilise le compte déjà connecté dans Brave\n"
-            "  ./lancer.sh                             lance la session (profil dédié)\n"
-            "  ./lancer.sh --dry-run --show-window     test visible sans liker\n"
+            "Processus:\n"
+            "  1. Connectez-vous à Instagram dans Brave (manuellement).\n"
+            "  2. Fermez Brave complètement.\n"
+            "  3. Lancez: ./lancer.sh\n"
             "\n"
-            "Note: --use-brave-profile nécessite que Brave soit complètement fermé.\n"
+            "Exemples:\n"
+            "  ./lancer.sh                         utilise le compte Instagram déjà connecté dans Brave\n"
+            "  ./lancer.sh --dry-run --show-window test visible sans liker\n"
+            "  ./lancer.sh --brave-profile-directory \"Profile 1\"  profil Brave spécifique\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--show-window", action="store_true", help="affiche la fenêtre Brave (headless=False)")
     p.add_argument("--panel", action="store_true", help="petit tableau de bord Tkinter")
-    p.add_argument("--connexion", action="store_true", help="efface le profil dédié et force une connexion manuelle")
-    p.add_argument("--use-brave-profile", action="store_true",
-                   help="utilise le profil Brave existant du système (compte déjà connecté dans Brave)")
     p.add_argument("--brave-profile-directory", default="Default",
-                   help="nom du profil Brave à utiliser avec --use-brave-profile (défaut: Default)")
+                   help="nom du profil Brave à utiliser (défaut: Default)")
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer")
-    p.add_argument("--username", default="", help="identifiant Instagram (utilisé avec --connexion)")
-    p.add_argument("--password", default="", help="mot de passe Instagram (utilisé avec --connexion)")
     args = p.parse_args()
 
     # SIGTERM traité comme Ctrl+C → fermeture propre du navigateur

@@ -1,27 +1,32 @@
 # IMHuman
 
-Prototype de navigation « humaine » sur le fil Instagram d'un **compte réel** (profil Brave dédié `./instagram_profile`).
+Prototype de navigation « humaine » sur le fil Instagram d'un **compte réel**.
 Défile `/`, aime ~20-30 % des posts, s'arrête seul. Aucun commentaire, aucune publication, aucun abonnement.
 
 ## Prérequis
 
 - Linux avec Brave installé (`brave-browser`)
+- Compte Instagram déjà connecté dans Brave
 - Python 3
 
 ## Utilisation
 
 ```bash
-./lancer.sh --connexion                 # ouvre Brave pour connecter le compte Instagram (profil dédié)
-./lancer.sh --use-brave-profile         # utilise le compte déjà connecté dans Brave
-./lancer.sh                             # lance la session (profil dédié)
+./lancer.sh                             # utilise le compte Instagram déjà connecté dans Brave
 ./lancer.sh --dry-run                   # simule les likes
 ./lancer.sh --show-window               # affiche Brave
+./lancer.sh --panel                     # petit tableau de bord Tkinter
 ./lancer.sh --help                      # affiche l'aide
 ```
 
-Deux modes :
-- **Profil dédié (recommandé)** : `./lancer.sh --connexion` ouvre Brave, vous vous connectez à Instagram, puis Entrée dans le terminal. La session est conservée dans `./instagram_profile`.
-- **Profil Brave existant** : `./lancer.sh --use-brave-profile` réutilise le profil Brave local où vous êtes déjà connecté à Instagram. **Brave doit être complètement fermé** avant le lancement (sinon le profil est verrouillé). Pour un autre profil Brave : `--brave-profile-directory "Profile 1"`.
+Processus :
+1. Connectez-vous à Instagram dans Brave (manuellement).
+2. Fermez Brave complètement.
+3. Lancez `./lancer.sh`.
+
+Le programme réutilise la session Brave locale (profil `Default` par défaut). Si aucun compte connecté n'est trouvé, il vous demande de vous connecter dans Brave manuellement puis de relancer. Il n'ouvre pas de page de connexion lui-même.
+
+Option : `--brave-profile-directory "Profile 1"` pour un autre profil Brave.
 
 Arrêts : 15-25 min, 15-20 likes, plafond quotidien (`PLAFOND_QUOTIDIEN` dans `main.py`, 40 par défaut),
 vérification de sécurité Instagram (arrêt immédiat, validation manuelle requise), Ctrl+C.
