@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-IMHuman — prototype de navigation « humaine » sur le fil Instagram d'un COMPTE DE TEST.
+IMHuman — prototype de navigation « humaine » sur le fil Instagram d'un compte réel.
 
 - Défile le fil d'accueil (/) par petits incréments irréguliers, avec des pauses de 3 à 10 s.
 - Aime aléatoirement ~20-30 % des publications rencontrées (jamais toutes).
 - Ne commente pas, ne publie pas, ne s'abonne pas (aucun code de ce type dans ce fichier).
 - S'arrête proprement : durée aléatoire 15-25 min, 15-20 likes, plafond quotidien,
   vérification de sécurité Instagram (arrêt immédiat), Ctrl+C.
-- Objectif prioritaire : RAM < 500 Mo (options Chromium sobres, rechargement périodique,
+- Objectif prioritaire : RAM < 500 Mo (options Brave sobres, rechargement périodique,
   aucun historique de posts en mémoire, panneau Tkinter minimal).
 
-À utiliser UNIQUEMENT avec un compte de test dédié (profil ./instagram_profile).
+Utilise un compte Instagram réel connecté dans un profil Brave dédié (./instagram_profile).
 """
 
 import argparse
@@ -27,10 +27,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-# Exécutable PyInstaller : Chromium est embarqué dans le paquet playwright
-# (installé avec PLAYWRIGHT_BROWSERS_PATH=0, voir README.md). Doit être défini AVANT l'import.
-if getattr(sys, "frozen", False):
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
+# Brave est utilisé comme navigateur (installé sur le système).
 
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import TimeoutError as PWTimeout
@@ -46,7 +43,7 @@ STATS_FILE = Path("./stats_instagram.json")   # historique + compteur quotidien
 # Plafond quotidien GLOBAL de likes (modifiable).
 # Justification : un utilisateur réel aime typiquement quelques dizaines de posts par jour ;
 # 40 = environ 2 sessions de 15-20 likes. C'est assez bas pour rester discret et limiter le
-# risque de blocage d'action du compte de test, tout en laissant une activité utile.
+# risque de blocage d'action du compte, tout en laissant une activité utile.
 PLAFOND_QUOTIDIEN = 40
 
 TAUX_LIKE = (0.20, 0.30)          # fraction de posts aimés (tirée une fois par session)
@@ -57,8 +54,8 @@ RELOAD_TOUTES_S = 10 * 60         # page.reload() toutes les 10 min pour vider l
 VIEWPORT = {"width": 1024, "height": 768}
 BLOQUER_MEDIAS = True             # n'autorise pas le chargement des vidéos/audio (économie de RAM)
 
-# Arguments Chromium orientés faible consommation mémoire / camouflage
-ARGS_CHROMIUM = [
+# Arguments Brave orientés faible consommation mémoire / camouflage
+ARGS_BRAVE = [
     "--disable-gpu",
     "--disable-dev-shm-usage",
     "--mute-audio",
@@ -72,7 +69,7 @@ ARGS_CHROMIUM = [
     "--no-default-browser-check",
 ]
 if hasattr(os, "geteuid") and os.geteuid() == 0:
-    ARGS_CHROMIUM.append("--no-sandbox")              # nécessaire si lancé en root
+    ARGS_BRAVE.append("--no-sandbox")              # nécessaire si lancé en root
 
 # --------------------------------------------------------------------------- #
 # Table des libellés aria-label par langue (français + anglais minimum)
@@ -232,7 +229,7 @@ def lancer_panel() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Lancement de Chromium
+# Lancement de Brave
 # --------------------------------------------------------------------------- #
 JS_WEBDRIVER = "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
 
@@ -257,20 +254,33 @@ def appliquer_stealth(ctx, page) -> None:
         log(f"playwright-stealth (v1) ignoré : {e}")
 
 
-def lancer_chromium(pw, headless: bool):
-    """Ouvre le contexte persistant (cookies conservés dans ./instagram_profile)."""
+def trouver_brave() -> str:
+    """Retourne le chemin de l'exécutable Brave."""
+    for nom in ("brave-browser", "brave", "brave-browser-stable"):
+        chemin = shutil.which(nom)
+        if chemin:
+            return chemin
+    for chemin in ("/usr/bin/brave-browser", "/usr/bin/brave", "/snap/bin/brave", "/opt/brave.com/brave/brave-browser"):
+        if os.path.isfile(chemin) and os.access(chemin, os.X_OK):
+            return chemin
+    raise SystemExit("Brave introuvable. Installez Brave (ex: brave-browser) puis relancez.")
+
+
+def lancer_brave(pw, headless: bool):
+    """Ouvre Brave avec un profil persistant (cookies conservés dans ./instagram_profile)."""
+    executable = trouver_brave()
     try:
         ctx = pw.chromium.launch_persistent_context(
             str(PROFIL_DIR),
+            executable_path=executable,
             headless=headless,
             viewport=VIEWPORT,
-            args=ARGS_CHROMIUM,
+            args=ARGS_BRAVE,
             ignore_default_args=["--enable-automation"],
             service_workers="block",
         )
     except PWError as e:
-        raise SystemExit(f"Impossible de lancer Chromium : {e}\n"
-                         "→ Avez-vous exécuté « playwright install chromium » (voir README.md / lancer.sh) ?")
+        raise SystemExit(f"Impossible de lancer Brave ({executable}) : {e}")
     ctx.set_default_navigation_timeout(60000)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     appliquer_stealth(ctx, page)
@@ -392,16 +402,16 @@ def aller_accueil(page) -> None:
 
 
 def connexion_manuelle(pw) -> None:
-    """Ouvre Chromium visible, demande une connexion manuelle, attend la validation, ferme proprement."""
+    """Ouvre Brave visible, demande une connexion manuelle, attend la validation, ferme proprement."""
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise SystemExit("Connexion manuelle impossible : aucun affichage graphique détecté (SSH/serveur).\n"
                          "→ Connectez-vous une fois sur une machine avec écran, puis copiez ./instagram_profile ici.")
-    ctx, page = lancer_chromium(pw, headless=False)
+    ctx, page = lancer_brave(pw, headless=False)
     try:
         page.goto(BASE_URL + "/accounts/login/", wait_until="domcontentloaded", timeout=45000)
         for _ in range(3):
             print("\n" + "=" * 60 + "\n CONNEXION MANUELLE REQUISE\n"
-                  " Connectez-vous au COMPTE DE TEST dans la fenêtre Chromium qui vient de s'ouvrir.\n"
+                  " Connectez-vous à votre compte Instagram dans l'onglet Brave qui vient de s'ouvrir.\n"
                   " Une fois sur le fil d'actualité, revenez ici et appuyez sur Entrée.\n" + "=" * 60, flush=True)
             try:
                 input()
@@ -434,7 +444,7 @@ def ouvrir_session(pw, args, holder: dict):
         shutil.rmtree(PROFIL_DIR, ignore_errors=True)
         connexion_manuelle(pw)
 
-    ctx, page = lancer_chromium(pw, headless)
+    ctx, page = lancer_brave(pw, headless)
     holder["ctx"] = ctx
     aller_accueil(page)
     if detecter_verification(page):
@@ -444,7 +454,7 @@ def ouvrir_session(pw, args, holder: dict):
         ctx.close()
         holder["ctx"] = None
         connexion_manuelle(pw)
-        ctx, page = lancer_chromium(pw, headless)
+        ctx, page = lancer_brave(pw, headless)
         holder["ctx"] = ctx
         aller_accueil(page)
         if detecter_verification(page):
@@ -570,7 +580,7 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
 # --------------------------------------------------------------------------- #
 def main() -> int:
     p = argparse.ArgumentParser(
-        description="IMHuman — navigation automatique du fil Instagram d'un compte de TEST.",
+        description="IMHuman — navigation automatique du fil Instagram d'un compte réel (Brave).",
         epilog=(
             "Exemples:\n"
             "  ./lancer.sh --connexion     première connexion au compte Instagram\n"
@@ -580,7 +590,7 @@ def main() -> int:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--show-window", action="store_true", help="affiche la fenêtre Chromium (headless=False)")
+    p.add_argument("--show-window", action="store_true", help="affiche la fenêtre Brave (headless=False)")
     p.add_argument("--panel", action="store_true", help="petit tableau de bord Tkinter")
     p.add_argument("--connexion", action="store_true", help="efface le profil et force une connexion manuelle")
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer")
