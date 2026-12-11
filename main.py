@@ -444,11 +444,41 @@ def demander_connexion_manuelle() -> None:
     )
 
 
-def _brave_profile_verrouille(user_data_dir: Path) -> bool:
-    for nom in ("SingletonLock", "SingletonSocket", "lockfile"):
+def _processus_brave_actif(user_data_dir: Path) -> bool:
+    if _pids_brave_pour_profil(user_data_dir):
+        return True
+    lock = user_data_dir / "SingletonLock"
+    if lock.is_symlink():
+        try:
+            cible = os.readlink(lock)
+            pid = int(str(cible).rsplit("-", 1)[-1])
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore").lower()
+            if pid > 0 and Path(f"/proc/{pid}").exists() and ("brave" in cmd or "chrome" in cmd or "chromium" in cmd):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _nettoyer_singletons_obsoletes(user_data_dir: Path) -> None:
+    """Supprime les verrous Brave obsolètes si aucun processus Brave n'utilise ce profil."""
+    if _processus_brave_actif(user_data_dir):
+        return
+    for nom in ("SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"):
         p = user_data_dir / nom
-        if p.exists():
-            return True
+        try:
+            if p.is_symlink() or p.exists():
+                p.unlink()
+                log(f"Verrou Brave obsolète supprimé: {p.name}")
+        except OSError:
+            pass
+
+
+def _brave_profile_verrouille(user_data_dir: Path) -> bool:
+    if _processus_brave_actif(user_data_dir):
+        return True
+    # Fichiers singleton présents mais aucun process Brave: obsolètes
+    _nettoyer_singletons_obsoletes(user_data_dir)
     return False
 
 
