@@ -63,11 +63,11 @@ ARGS_CHROMIUM = [
     "--disable-dev-shm-usage",
     "--mute-audio",
     "--disable-extensions",
-    "--disable-background-networking",
     "--disable-blink-features=AutomationControlled",  # masque navigator.webdriver
     "--disable-software-rasterizer",
     "--js-flags=--max-old-space-size=256",            # plafonne le tas JS V8
-    "--disk-cache-size=1",                            # cache disque minimal
+    "--disk-cache-size=67108864",                     # 64 Mo : évite de re-télécharger sur connexions lentes
+    "--disable-quic",                                 # plus stable sur connexions à latence élevée
     "--no-first-run",
     "--no-default-browser-check",
 ]
@@ -266,15 +266,28 @@ def lancer_chromium(pw, headless: bool):
             viewport=VIEWPORT,
             args=ARGS_CHROMIUM,
             ignore_default_args=["--enable-automation"],
+            service_workers="block",
         )
     except PWError as e:
         raise SystemExit(f"Impossible de lancer Chromium : {e}\n"
                          "→ Avez-vous exécuté « playwright install chromium » (voir README.md / lancer.sh) ?")
+    ctx.set_default_navigation_timeout(60000)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     appliquer_stealth(ctx, page)
     if BLOQUER_MEDIAS:
-        ctx.route("**/*", lambda r: r.abort() if r.request.resource_type == "media" else r.continue_())
-    page.set_default_timeout(15000)
+        def _filtrer_requete(route):
+            req = route.request
+            if req.resource_type in ("media", "font"):
+                return route.abort()
+            if req.resource_type == "image":
+                # Autorise les images Instagram nécessaires, bloque le reste (économie bande passante)
+                url = req.url.lower()
+                if any(h in url for h in ("instagram", "fbcdn.net", "cdninstagram", "facebook")):
+                    return route.continue_()
+                return route.abort()
+            return route.continue_()
+        ctx.route("**/*", _filtrer_requete)
+    page.set_default_timeout(20000)
     return ctx, page
 
 
@@ -556,7 +569,17 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
 # Programme principal
 # --------------------------------------------------------------------------- #
 def main() -> int:
-    p = argparse.ArgumentParser(description="Navigation automatique sur le fil Instagram d'un compte de TEST.")
+    p = argparse.ArgumentParser(
+        description="IMHuman — navigation automatique du fil Instagram d'un compte de TEST.",
+        epilog=(
+            "Exemples:\n"
+            "  ./lancer.sh --connexion     première connexion au compte Instagram\n"
+            "  ./lancer.sh                 lance la session (compte déjà connecté)\n"
+            "  ./lancer.sh --dry-run       simule sans liker\n"
+            "  ./lancer.sh --show-window   affiche le navigateur\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("--show-window", action="store_true", help="affiche la fenêtre Chromium (headless=False)")
     p.add_argument("--panel", action="store_true", help="petit tableau de bord Tkinter")
     p.add_argument("--connexion", action="store_true", help="efface le profil et force une connexion manuelle")
