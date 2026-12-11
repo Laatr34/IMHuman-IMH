@@ -37,7 +37,7 @@ from playwright.sync_api import sync_playwright
 # Constantes modifiables
 # --------------------------------------------------------------------------- #
 BASE_URL = "https://www.instagram.com"
-PROFIL_DIR = Path("./instagram_profile")      # session persistante (cookies)
+PROFIL_DIR = Path("./instagram_profile")      # session persistante dédiée (cookies)
 STATS_FILE = Path("./stats_instagram.json")   # historique + compteur quotidien
 
 # Plafond quotidien GLOBAL de likes (modifiable).
@@ -266,20 +266,40 @@ def trouver_brave() -> str:
     raise SystemExit("Brave introuvable. Installez Brave (ex: brave-browser) puis relancez.")
 
 
-def lancer_brave(pw, headless: bool):
-    """Ouvre Brave avec un profil persistant (cookies conservés dans ./instagram_profile)."""
+def brave_user_data_dir_defaut() -> Path:
+    for p in (
+        Path.home() / ".config/BraveSoftware/Brave-Browser",
+        Path.home() / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser",
+        Path.home() / "snap/brave/current/.config/BraveSoftware/Brave-Browser",
+    ):
+        if p.exists():
+            return p
+    return Path.home() / ".config/BraveSoftware/Brave-Browser"
+
+
+def lancer_brave(pw, headless: bool, user_data_dir: Path = PROFIL_DIR, profile_directory: str | None = None):
+    """Ouvre Brave avec un profil persistant."""
     executable = trouver_brave()
+    args = list(ARGS_BRAVE)
+    if profile_directory:
+        args.append(f"--profile-directory={profile_directory}")
     try:
         ctx = pw.chromium.launch_persistent_context(
-            str(PROFIL_DIR),
+            str(user_data_dir),
             executable_path=executable,
             headless=headless,
             viewport=VIEWPORT,
-            args=ARGS_BRAVE,
+            args=args,
             ignore_default_args=["--enable-automation"],
             service_workers="block",
         )
     except PWError as e:
+        msg = str(e)
+        if "ProcessSingleton" in msg or "profile is already in use" in msg.lower() or "existing browser" in msg.lower():
+            raise SystemExit(
+                f"Impossible d'utiliser ce profil Brave ({user_data_dir}) : il est déjà ouvert.\n"
+                "→ Fermez complètement Brave puis relancez, ou utilisez le profil dédié (sans --use-brave-profile)."
+            )
         raise SystemExit(f"Impossible de lancer Brave ({executable}) : {e}")
     ctx.set_default_navigation_timeout(60000)
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -437,24 +457,46 @@ def connexion_manuelle(pw) -> None:
 
 
 def ouvrir_session(pw, args, holder: dict):
-    """Vérifie la session en invisible ; si absente/expirée → connexion manuelle puis relance invisible."""
+    """Vérifie la session ; utilise le profil Brave existant si demandé, sinon le profil dédié."""
     headless = not args.show_window
+    use_brave = bool(getattr(args, "use_brave_profile", False))
+    user_data_dir = brave_user_data_dir_defaut() if use_brave else PROFIL_DIR
+    profile_dir = getattr(args, "brave_profile_directory", "Default") if use_brave else None
+
+    if use_brave:
+        log(f"Utilisation du profil Brave existant : {user_data_dir} ({profile_dir})")
+        ctx, page = lancer_brave(pw, headless, user_data_dir=user_data_dir, profile_directory=profile_dir)
+        holder["ctx"] = ctx
+        aller_accueil(page)
+        if detecter_verification(page):
+            raise VerificationRequise()
+        if not est_connecte(page):
+            ctx.close()
+            holder["ctx"] = None
+            raise SystemExit(
+                "Aucun compte Instagram connecté dans ce profil Brave.\n"
+                "→ Connectez-vous à Instagram dans Brave (profil concerné), fermez Brave, puis relancez ;\n"
+                "  ou utilisez --connexion pour créer une session dans le profil dédié."
+            )
+        log("Session active : compte Instagram détecté dans Brave.")
+        return page
+
     if args.connexion:
-        log("--connexion : suppression du profil existant.")
+        log("--connexion : suppression du profil dédié existant.")
         shutil.rmtree(PROFIL_DIR, ignore_errors=True)
         connexion_manuelle(pw)
 
-    ctx, page = lancer_brave(pw, headless)
+    ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
     holder["ctx"] = ctx
     aller_accueil(page)
     if detecter_verification(page):
         raise VerificationRequise()
     if not est_connecte(page):
-        log("Aucun compte Instagram connecté dans ce profil.")
+        log("Aucun compte Instagram connecté dans le profil dédié.")
         ctx.close()
         holder["ctx"] = None
         connexion_manuelle(pw)
-        ctx, page = lancer_brave(pw, headless)
+        ctx, page = lancer_brave(pw, headless, user_data_dir=PROFIL_DIR)
         holder["ctx"] = ctx
         aller_accueil(page)
         if detecter_verification(page):
@@ -583,16 +625,22 @@ def main() -> int:
         description="IMHuman — navigation automatique du fil Instagram d'un compte réel (Brave).",
         epilog=(
             "Exemples:\n"
-            "  ./lancer.sh --connexion     première connexion au compte Instagram\n"
-            "  ./lancer.sh                 lance la session (compte déjà connecté)\n"
-            "  ./lancer.sh --dry-run       simule sans liker\n"
-            "  ./lancer.sh --show-window   affiche le navigateur\n"
+            "  ./lancer.sh --connexion                 connexion dans le profil dédié\n"
+            "  ./lancer.sh --use-brave-profile         utilise le compte déjà connecté dans Brave\n"
+            "  ./lancer.sh                             lance la session (profil dédié)\n"
+            "  ./lancer.sh --dry-run --show-window     test visible sans liker\n"
+            "\n"
+            "Note: --use-brave-profile nécessite que Brave soit complètement fermé.\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--show-window", action="store_true", help="affiche la fenêtre Brave (headless=False)")
     p.add_argument("--panel", action="store_true", help="petit tableau de bord Tkinter")
-    p.add_argument("--connexion", action="store_true", help="efface le profil et force une connexion manuelle")
+    p.add_argument("--connexion", action="store_true", help="efface le profil dédié et force une connexion manuelle")
+    p.add_argument("--use-brave-profile", action="store_true",
+                   help="utilise le profil Brave existant du système (compte déjà connecté dans Brave)")
+    p.add_argument("--brave-profile-directory", default="Default",
+                   help="nom du profil Brave à utiliser avec --use-brave-profile (défaut: Default)")
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer")
     args = p.parse_args()
 
