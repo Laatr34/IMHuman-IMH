@@ -30,8 +30,10 @@ Le programme réutilise la session Brave locale (profil `Default` par défaut). 
 
 Options utiles :
 - `--dry-run` : simule les likes (aucun like réel), utile pour tester.
+- `--max-likes N` : nombre max de likes pour la session.
+- `--max-consecutive-likes N` : limite les likes d'affilée (défaut: 2) pour éviter un pattern suspect.
 - `--only-scroll` : défile uniquement le fil.
-- `--only-likes` : like les posts rencontrés (mode non aléatoire).
+- `--only-likes` : like les posts rencontrés (en respectant la limite de consécutifs).
 - `--brave-profile-directory "Profile 1"` : autre profil Brave.
 
 `Ctrl+C` : arrête l'application et ferme/kill Brave lancé par le programme.

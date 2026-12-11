@@ -104,7 +104,7 @@ SELECTEURS_VERIF = ('input[name="security_code"]', 'input[name="verificationCode
 # --------------------------------------------------------------------------- #
 # État partagé minimal (seuls compteurs conservés en mémoire)
 # --------------------------------------------------------------------------- #
-ETAT = {"likes": 0, "scrolls": 0, "debut": time.monotonic(), "fin": None, "fini": False}
+ETAT = {"likes": 0, "scrolls": 0, "likes_consecutifs": 0, "debut": time.monotonic(), "fin": None, "fini": False}
 
 
 class VerificationRequise(Exception):
@@ -620,7 +620,7 @@ def tenter_like(page, post, libs: dict, dry_run: bool) -> str:
     return "aime" if a_clique and post.locator(sel_unlike).count() > 0 else "echec"
 
 
-def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: int, only_scroll: bool, only_likes: bool) -> None:
+def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: int, only_scroll: bool, only_likes: bool, max_consecutifs: int) -> None:
     for _ in range(2):  # au plus 2 posts par cycle de défilement
         if not only_scroll and ETAT["likes"] >= cible:
             return
@@ -629,17 +629,38 @@ def traiter_posts_visibles(page, libs: dict, taux: float, dry_run: bool, cible: 
         post = page.locator('article[data-imh="en-cours"]').first
         try:
             if only_scroll:
-                pass
+                ETAT["likes_consecutifs"] = 0
+                continue
+            limite = max(1, max_consecutifs)
+            peut_liker = ETAT["likes_consecutifs"] < limite
+            doit_liker = False
+            if only_likes:
+                doit_liker = peut_liker
+                if not peut_liker:
+                    log("Pause likes : évite des likes consécutifs.")
             else:
-                doit_liker = True if only_likes else (random.random() < taux)
-                if doit_liker:
-                    res = tenter_like(page, post, libs, dry_run)
-                    if res in ("aime", "simule"):
-                        ETAT["likes"] += 1
-                        log(f"Like {'simulé' if res == 'simule' else 'effectué'} ({ETAT['likes']}/{cible}).")
-                    elif res == "echec":
-                        log("Bouton like introuvable/illisible après 2 essais : post suivant.")
-                    page.wait_for_timeout(random.randint(800, 2500))
+                if peut_liker and random.random() < taux:
+                    doit_liker = True
+                elif not peut_liker:
+                    # force une pause après une série de likes
+                    doit_liker = False
+
+            if doit_liker:
+                res = tenter_like(page, post, libs, dry_run)
+                if res in ("aime", "simule"):
+                    ETAT["likes"] += 1
+                    ETAT["likes_consecutifs"] += 1
+                    log(f"Like {'simulé' if res == 'simule' else 'effectué'} ({ETAT['likes']}/{cible}).")
+                elif res == "echec":
+                    ETAT["likes_consecutifs"] = 0
+                    log("Bouton like introuvable/illisible après 2 essais : post suivant.")
+                elif res == "deja":
+                    # déjà aimé: ne compte pas comme action, on ne casse pas la série artificiellement
+                    pass
+                page.wait_for_timeout(random.randint(800, 2500))
+            else:
+                ETAT["likes_consecutifs"] = 0
+                page.wait_for_timeout(random.randint(400, 1200))
         finally:
             page.evaluate(JS_TERMINER_POST)
 
@@ -649,8 +670,10 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
     libs = LIBELLES[detecter_langue(page)]
     only_scroll = bool(getattr(args, "only_scroll", False))
     only_likes = bool(getattr(args, "only_likes", False))
+    max_consecutifs = int(getattr(args, "max_consecutive_likes", 2) or 2)
     mode = "scroll seulement" if only_scroll else ("likes seulement" if only_likes else "scroll + likes")
-    log(f"Objectif : {cible} likes max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}, mode={mode}"
+    cible_txt = "∞" if only_scroll else str(cible)
+    log(f"Objectif : {cible_txt} likes max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}, max likes consécutifs={max_consecutifs}, mode={mode}"
         f"{' [DRY-RUN]' if args.dry_run else ''}.")
     dernier_reload = time.monotonic()
     while True:
@@ -663,7 +686,7 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
         defiler_un_peu(page)
         ETAT["scrolls"] += 1
         log_progression()
-        traiter_posts_visibles(page, libs, taux, args.dry_run, cible, only_scroll, only_likes)
+        traiter_posts_visibles(page, libs, taux, args.dry_run, cible, only_scroll, only_likes, max_consecutifs)
         time.sleep(random.uniform(*PAUSE_LECTURE))  # « lecture »
         if time.monotonic() - dernier_reload >= RELOAD_TOUTES_S:
             log("Rechargement périodique (libère la mémoire du DOM).")
@@ -702,6 +725,10 @@ def main() -> int:
     mode.add_argument("--only-scroll", action="store_true", help="fait uniquement défiler le fil (aucun like)")
     mode.add_argument("--only-likes", action="store_true", help="like les posts rencontrés (sans mode aléatoire)")
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer (test sans action réelle)")
+    p.add_argument("--max-likes", type=int, default=0,
+                   help="nombre max de likes pour cette session (0 = valeur aléatoire sûre)")
+    p.add_argument("--max-consecutive-likes", type=int, default=2,
+                   help="max de likes d'affilée avant de scroller sans liker (défaut: 2)")
     args = p.parse_args()
 
     # SIGTERM traité comme Ctrl+C → fermeture propre du navigateur
@@ -710,14 +737,22 @@ def main() -> int:
     stats = charger_stats()
     restant = PLAFOND_QUOTIDIEN - likes_du_jour(stats)
     only_scroll = bool(getattr(args, "only_scroll", False))
+    max_likes = int(getattr(args, "max_likes", 0) or 0)
+    max_consecutifs = int(getattr(args, "max_consecutive_likes", 2) or 2)
+    if max_consecutifs < 1:
+        max_consecutifs = 1
     if not only_scroll and restant <= 0 and not args.dry_run:
         log(f"Plafond quotidien atteint ({PLAFOND_QUOTIDIEN} likes) : aucune action aujourd'hui.")
         return 0
-    cible = random.randint(*CIBLE_LIKES)
+    if max_likes > 0:
+        cible = max_likes
+    else:
+        cible = random.randint(*CIBLE_LIKES)
     if not args.dry_run and not only_scroll:
         cible = min(cible, restant)
     if only_scroll:
         cible = 0
+    args.max_consecutive_likes = max_consecutifs
     duree_max = random.randint(DUREE_MAX_MIN[0] * 60, DUREE_MAX_MIN[1] * 60)
 
     if args.panel:
