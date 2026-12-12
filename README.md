@@ -1,45 +1,44 @@
 # IMHuman
 
 Prototype de navigation « humaine » sur le fil Instagram d'un **compte réel**.
-Défile `/`, aime ~20-30 % des posts, s'arrête seul. Aucun commentaire, aucune publication, aucun abonnement.
+Défile, like de façon limitée/aléatoire, puis s'arrête. Aucun commentaire/publication/abonnement.
 
-## Prérequis
+## Fonctionnalités
+- Dashboard (Tkinter) : **Dashboard / Statistiques / Configuration / Logs / Aide**
+- Config GUI : max likes/scrolls session, durée, likes consécutifs, limites quotidiennes likes+scrolls (`undefined` = infini), mode, navigateur
+- Navigateurs supportés (si installés) : **Brave, Chrome/Chromium, Firefox**
+- Session navigateur dédiée à l’app (pas la session principale), réutilise la connexion Instagram locale
+- Arrêts sûrs : durée/limites/plafonds quotidiens/Ctrl+C/vérification sécurité Instagram
 
-- Linux avec Brave installé (`brave-browser`)
-- Compte Instagram déjà connecté dans Brave
-- Python 3
-
-## Utilisation
-
+## Lancer (source)
 ```bash
-./lancer.sh --config                    # fenêtre de configuration (likes/scrolls/limites)
-./lancer.sh                             # scroll + likes (défaut)
-./lancer.sh --only-scroll               # scroll seulement
-./lancer.sh --only-likes                # like seulement
-./lancer.sh --dry-run                   # test sans liker réellement
-./lancer.sh --show-window               # affiche la session Brave ouverte par l'app
-./lancer.sh --panel                     # petit tableau de bord Tkinter
-./lancer.sh --help                      # affiche l'aide
+./lancer.sh                 # ouvre le dashboard
+./lancer.sh --config        # dashboard sur Configuration
+./lancer.sh --run           # lance directement avec la config
+./lancer.sh --run --browser chrome --only-scroll --show-window
+./lancer.sh --help
 ```
 
-Processus :
-1. Connectez-vous à Instagram dans Brave (manuellement).
-2. Lancez `./lancer.sh`.
+## Linux (binaire / paquet)
+Release Linux (build GitHub Actions) : `latest-linux` (binaire + `.sh` + `.deb` + `install.sh`).
 
-L'application ouvre **sa propre session Brave** (profil séparé, pas en navigation privée) en réutilisant la connexion Instagram du profil Brave local ; vous n'avez pas besoin de fermer votre Brave existant. À l'arrêt, elle ferme uniquement la session Brave qu'elle a ouverte.
+```bash
+# exécutable direct
+chmod +x imhuman-linux-x64
+./imhuman-linux-x64
 
-Options utiles :
-- `--config` : règle max likes/scrolls session, durée, likes consécutifs, limite likes/jour et limite scrolls/jour (`undefined` = infini).
-- `--dry-run` : simule les likes (aucun like réel).
-- `--max-likes N` / `--max-scrolls N` : limites de session.
-- `--max-consecutive-likes N` : limite les likes d'affilée (défaut: 2).
-- `--only-scroll` / `--only-likes`.
-- `--brave-profile-directory "Profile 1"` : autre profil Brave source.
+# ou install système
+sudo bash install.sh
+imhuman
 
-`Ctrl+C` : arrête l'application et ferme la session Brave ouverte par l'application.
+# Debian/Ubuntu
+sudo dpkg -i imhuman_*_amd64.deb
+imhuman
+```
 
-Arrêts : 15-25 min, 15-20 likes, plafond quotidien (`PLAFOND_QUOTIDIEN` dans `main.py`, 40 par défaut),
-vérification de sécurité Instagram (arrêt immédiat, validation manuelle requise), Ctrl+C.
-Statistiques : `stats_instagram.json` (écrit en fin de session).
+Sur Arch/Fedora/autres : utiliser le binaire `imhuman-linux-x64` (ou `install.sh`).
 
-> Les sélecteurs `aria-label` n'ont pas été validés sur l'interface Instagram réelle (signalé dans le code).
+## Notes
+- Connecte-toi d’abord à Instagram dans le navigateur choisi.
+- `Ctrl+C` / arrêt : ferme la session navigateur ouverte par l’app.
+- Fichiers locaux (ignorés git) : `config_instagram.json`, `stats_instagram.json`, `browser_session_profile/`.

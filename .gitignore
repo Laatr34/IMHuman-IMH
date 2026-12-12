@@ -1,6 +1,7 @@
 # Profils/sessions locales (cookies Instagram : NE JAMAIS versionner)
 instagram_profile/
 brave_session_profile/
+browser_session_profile/
 # Config/stats locales
 stats_instagram.json
 stats_instagram.json.*

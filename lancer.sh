@@ -25,8 +25,8 @@ installer_deps_systeme() {
 
 installer_deps_systeme
 
-if ! command -v brave-browser >/dev/null 2>&1 && ! command -v brave >/dev/null 2>&1 && ! command -v brave-browser-stable >/dev/null 2>&1; then
-  echo "[lancer] Brave introuvable. Installez Brave (brave-browser) puis relancez." >&2
+if ! command -v brave-browser >/dev/null 2>&1 && ! command -v brave >/dev/null 2>&1 && ! command -v brave-browser-stable >/dev/null 2>&1   && ! command -v google-chrome >/dev/null 2>&1 && ! command -v google-chrome-stable >/dev/null 2>&1   && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1   && ! command -v firefox >/dev/null 2>&1; then
+  echo "[lancer] Aucun navigateur supporté trouvé (brave/chrome/chromium/firefox). Installez-en un puis relancez." >&2
   exit 1
 fi
 
