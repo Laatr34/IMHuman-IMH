@@ -1,8 +1,10 @@
-# Profil Chromium (cookies de la session Instagram : NE JAMAIS versionner)
+# Profils/sessions locales (cookies Instagram : NE JAMAIS versionner)
 instagram_profile/
-# Statistiques locales
+brave_session_profile/
+# Config/stats locales
 stats_instagram.json
 stats_instagram.json.*
+config_instagram.json
 # Environnement et compilation
 .venv/
 __pycache__/

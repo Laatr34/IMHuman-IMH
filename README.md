@@ -12,32 +12,31 @@ Défile `/`, aime ~20-30 % des posts, s'arrête seul. Aucun commentaire, aucune 
 ## Utilisation
 
 ```bash
-./lancer.sh                             # scroll + likes (défaut), compte Brave déjà connecté
-./lancer.sh --config                    # ouvre la fenêtre de configuration
+./lancer.sh --config                    # fenêtre de configuration (likes/scrolls/limites)
+./lancer.sh                             # scroll + likes (défaut)
 ./lancer.sh --only-scroll               # scroll seulement
 ./lancer.sh --only-likes                # like seulement
 ./lancer.sh --dry-run                   # test sans liker réellement
-./lancer.sh --show-window               # affiche Brave
+./lancer.sh --show-window               # affiche la session Brave ouverte par l'app
 ./lancer.sh --panel                     # petit tableau de bord Tkinter
 ./lancer.sh --help                      # affiche l'aide
 ```
 
 Processus :
 1. Connectez-vous à Instagram dans Brave (manuellement).
-2. Fermez Brave complètement.
-3. Lancez `./lancer.sh`.
+2. Lancez `./lancer.sh`.
 
-Le programme réutilise la session Brave locale (profil `Default` par défaut). Si aucun compte connecté n'est trouvé, il vous demande de vous connecter dans Brave manuellement puis de relancer. Il n'ouvre pas de page de connexion lui-même.
+L'application ouvre **sa propre session Brave** (profil séparé, pas en navigation privée) en réutilisant la connexion Instagram du profil Brave local ; vous n'avez pas besoin de fermer votre Brave existant. À l'arrêt, elle ferme uniquement la session Brave qu'elle a ouverte.
 
 Options utiles :
-- `--dry-run` : simule les likes (aucun like réel), utile pour tester.
-- `--max-likes N` : nombre max de likes pour la session.
-- `--max-consecutive-likes N` : limite les likes d'affilée (défaut: 2) pour éviter un pattern suspect.
-- `--only-scroll` : défile uniquement le fil.
-- `--only-likes` : like les posts rencontrés (en respectant la limite de consécutifs).
-- `--brave-profile-directory "Profile 1"` : autre profil Brave.
+- `--config` : règle max likes/scrolls session, durée, likes consécutifs, limite likes/jour et limite scrolls/jour (`undefined` = infini).
+- `--dry-run` : simule les likes (aucun like réel).
+- `--max-likes N` / `--max-scrolls N` : limites de session.
+- `--max-consecutive-likes N` : limite les likes d'affilée (défaut: 2).
+- `--only-scroll` / `--only-likes`.
+- `--brave-profile-directory "Profile 1"` : autre profil Brave source.
 
-`Ctrl+C` : arrête l'application et ferme/kill Brave lancé par le programme.
+`Ctrl+C` : arrête l'application et ferme la session Brave ouverte par l'application.
 
 Arrêts : 15-25 min, 15-20 likes, plafond quotidien (`PLAFOND_QUOTIDIEN` dans `main.py`, 40 par défaut),
 vérification de sécurité Instagram (arrêt immédiat, validation manuelle requise), Ctrl+C.

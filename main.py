@@ -173,15 +173,26 @@ def charger_stats() -> dict:
 
 
 def likes_du_jour(stats: dict) -> int:
-    q = stats["quotidien"]
-    return q["likes"] if q.get("date") == date.today().isoformat() else 0
+    q = stats.get("quotidien", {})
+    return q.get("likes", 0) if q.get("date") == date.today().isoformat() else 0
+
+
+def scrolls_du_jour(stats: dict) -> int:
+    q = stats.get("quotidien", {})
+    return q.get("scrolls", 0) if q.get("date") == date.today().isoformat() else 0
 
 
 def sauver_stats(stats: dict, motif: str, dry_run: bool) -> None:
-    """Ajoute la session à l'historique (sans l'écraser) et met à jour le plafond quotidien."""
+    """Ajoute la session à l'historique (sans l'écraser) et met à jour les compteurs quotidiens."""
     today = date.today().isoformat()
+    likes_jour = likes_du_jour(stats)
+    scrolls_jour = scrolls_du_jour(stats)
     if not dry_run:
-        stats["quotidien"] = {"date": today, "likes": likes_du_jour(stats) + ETAT["likes"]}
+        stats["quotidien"] = {
+            "date": today,
+            "likes": likes_jour + ETAT["likes"],
+            "scrolls": scrolls_jour + ETAT["scrolls"],
+        }
     stats["historique"].append({
         "date": datetime.now().isoformat(timespec="seconds"),
         "likes": ETAT["likes"],
@@ -452,8 +463,7 @@ def demander_connexion_manuelle() -> None:
     """Demande à l'utilisateur de connecter Instagram dans Brave (sans ouvrir de navigateur)."""
     raise SystemExit(
         "Aucun compte Instagram connecté trouvé.\n"
-        "→ Ouvrez Brave manuellement, connectez-vous à votre compte Instagram, puis fermez Brave.\n"
-        "→ Relancez ensuite l'application : ./lancer.sh"
+        "→ Ouvrez Brave manuellement, connectez-vous à votre compte Instagram, puis relancez l'application."
     )
 
 
@@ -514,7 +524,16 @@ def normaliser_limite_quotidienne(val) -> int | None:
 
 
 def charger_config() -> dict:
-    cfg = {"max_likes": 0, "duree_minutes": 0, "max_consecutive_likes": 2, "only_scroll": False, "only_likes": False, "daily_limit": 40}
+    cfg = {
+        "max_likes": 0,          # 0 = auto
+        "max_scrolls": 0,        # 0 = auto (pas de limite session)
+        "duree_minutes": 0,      # 0 = auto
+        "max_consecutive_likes": 2,
+        "only_scroll": False,
+        "only_likes": False,
+        "daily_like_limit": 40,  # None/undefined = infini
+        "daily_scroll_limit": None, # None/undefined = infini
+    }
     if not CONFIG_FILE.exists():
         return cfg
     try:
@@ -523,9 +542,21 @@ def charger_config() -> dict:
             for k, v in cfg.items():
                 if k in data:
                     cfg[k] = data[k]
+            # compat ancien nom
+            if "daily_limit" in data and "daily_like_limit" not in data:
+                cfg["daily_like_limit"] = data["daily_limit"]
     except (OSError, json.JSONDecodeError):
         pass
-    cfg["daily_limit"] = normaliser_limite_quotidienne(cfg.get("daily_limit", 40))
+    cfg["daily_like_limit"] = normaliser_limite_quotidienne(cfg.get("daily_like_limit", 40))
+    # daily_scroll_limit: absent/undefined/"",None => None ; 0 ou nombre => valeur numérique
+    dsl = cfg.get("daily_scroll_limit", None)
+    if dsl is None or (isinstance(dsl, str) and dsl.strip().lower() in {"undefined", "infini", "infinite", "none", "null", "illimite", "illimité", ""}):
+        cfg["daily_scroll_limit"] = None
+    else:
+        try:
+            cfg["daily_scroll_limit"] = max(0, int(dsl))
+        except (TypeError, ValueError):
+            cfg["daily_scroll_limit"] = None
     return cfg
 
 
@@ -553,7 +584,7 @@ def ouvrir_config_gui() -> dict | None:
     result = {"cfg": None}
     root = tk.Tk()
     root.title("IMHuman - Configuration")
-    root.geometry("460x390")
+    root.geometry("500x470")
     root.resizable(False, False)
     root.configure(bg="#1f1f24")
 
@@ -584,46 +615,60 @@ def ouvrir_config_gui() -> dict | None:
     card.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
     v_likes = tk.StringVar(value=str(cfg.get("max_likes", 0)))
+    v_scrolls = tk.StringVar(value=str(cfg.get("max_scrolls", 0)))
     v_duree = tk.StringVar(value=str(cfg.get("duree_minutes", 0)))
     v_cons = tk.StringVar(value=str(cfg.get("max_consecutive_likes", 2)))
-    v_daily = tk.StringVar(value=("undefined" if cfg.get("daily_limit") is None else str(cfg.get("daily_limit", 40))))
+    v_daily_likes = tk.StringVar(value=("undefined" if cfg.get("daily_like_limit") is None else str(cfg.get("daily_like_limit", 40))))
+    v_daily_scrolls = tk.StringVar(value=("undefined" if cfg.get("daily_scroll_limit") is None else str(cfg.get("daily_scroll_limit", 0))))
     v_mode = tk.StringVar(value="scroll" if cfg.get("only_scroll") else ("likes" if cfg.get("only_likes") else "mix"))
 
     champs = [
         ("Max likes / session (0 = auto)", v_likes),
+        ("Max scrolls / session (0 = auto)", v_scrolls),
         ("Durée (minutes, 0 = auto)", v_duree),
         ("Likes consécutifs max", v_cons),
-        ("Limite likes / jour (undefined = infini)", v_daily),
+        ("Limite likes / jour (undefined = infini)", v_daily_likes),
+        ("Limite scrolls / jour (undefined = infini)", v_daily_scrolls),
     ]
     for i, (label, var) in enumerate(champs):
         ttk.Label(card, text=label).grid(row=i, column=0, sticky="w", pady=7)
         e = ttk.Entry(card, textvariable=var, width=14)
         e.grid(row=i, column=1, sticky="e", pady=7)
-    ttk.Label(card, text="Mode").grid(row=4, column=0, sticky="w", pady=7)
-    ttk.Combobox(card, textvariable=v_mode, values=["mix", "scroll", "likes"], width=12, state="readonly").grid(row=4, column=1, sticky="e", pady=7)
+    ttk.Label(card, text="Mode").grid(row=6, column=0, sticky="w", pady=7)
+    ttk.Combobox(card, textvariable=v_mode, values=["mix", "scroll", "likes"], width=12, state="readonly").grid(row=6, column=1, sticky="e", pady=7)
     card.columnconfigure(0, weight=1)
+
+    def _parse_limit(raw: str, allow_undefined_infini: bool = True):
+        t = raw.strip()
+        if allow_undefined_infini and t.lower() in {"undefined", "infini", "infinite", "none", "null", "illimite", "illimité", ""}:
+            return None
+        n = int(t)
+        if n < 0:
+            return None
+        return n
 
     def save():
         try:
             ml = max(0, int(v_likes.get().strip() or 0))
+            ms = max(0, int(v_scrolls.get().strip() or 0))
             dm = max(0, int(v_duree.get().strip() or 0))
             mc = max(1, int(v_cons.get().strip() or 2))
+            daily_likes = _parse_limit(v_daily_likes.get())
+            daily_scrolls = _parse_limit(v_daily_scrolls.get())
         except ValueError:
-            messagebox.showerror("Erreur", "Valeurs numériques invalides.")
+            messagebox.showerror("Erreur", "Valeurs numériques invalides (ou utilisez undefined).")
             return
-        daily_raw = v_daily.get().strip()
-        daily = normaliser_limite_quotidienne(daily_raw)
-        if daily_raw and daily is not None:
-            try:
-                int(daily_raw)
-            except ValueError:
-                if daily_raw.lower() not in {"undefined", "infini", "infinite", "none", "null", "illimite", "illimité"}:
-                    messagebox.showerror("Erreur", "Limite quotidienne invalide (nombre ou undefined).")
-                    return
         mode = v_mode.get()
-        out = {"max_likes": ml, "duree_minutes": dm, "max_consecutive_likes": mc,
-               "daily_limit": daily,
-               "only_scroll": mode == "scroll", "only_likes": mode == "likes"}
+        out = {
+            "max_likes": ml,
+            "max_scrolls": ms,
+            "duree_minutes": dm,
+            "max_consecutive_likes": mc,
+            "daily_like_limit": daily_likes,
+            "daily_scroll_limit": daily_scrolls,
+            "only_scroll": mode == "scroll",
+            "only_likes": mode == "likes",
+        }
         sauver_config(out)
         result["cfg"] = out
         root.destroy()
@@ -685,30 +730,93 @@ def fermer_brave(holder: dict, force_kill: bool = False) -> None:
             pass
 
 
+SESSION_DIR = Path("./brave_session_profile")  # profil Brave dédié à l'app (session séparée)
+
+
+def _copier_profil_brave_session(src_user_data: Path, profile_directory: str, dst_user_data: Path) -> None:
+    """Copie minimale du profil Brave pour réutiliser la connexion Instagram sans fermer Brave."""
+    src = src_user_data / profile_directory
+    dst = dst_user_data / profile_directory
+    if not src.exists():
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    # Fichiers utiles pour la session/cookies
+    noms = {
+        "Cookies", "Cookies-journal", "Login Data", "Login Data-journal",
+        "Web Data", "Web Data-journal", "Preferences", "Secure Preferences",
+        "Network Persistent State", "Extension Cookies", "Extension Cookies-journal",
+    }
+    for nom in noms:
+        s = src / nom
+        if s.is_file():
+            try:
+                shutil.copy2(s, dst / nom)
+            except OSError:
+                pass
+    # Dossiers utiles
+    for nom in ("Network", "Local Storage", "Session Storage", "IndexedDB", "Service Worker", "Storage"):
+        s = src / nom
+        d = dst / nom
+        if s.is_dir():
+            try:
+                shutil.copytree(s, d, dirs_exist_ok=True)
+            except OSError:
+                pass
+    # "Local State" au niveau user-data
+    ls = src_user_data / "Local State"
+    if ls.is_file():
+        try:
+            shutil.copy2(ls, dst_user_data / "Local State")
+        except OSError:
+            pass
+
+
 def ouvrir_session(pw, args, holder: dict):
-    """Utilise la session Instagram déjà connectée dans Brave ; n'ouvre jamais de page de login."""
+    """Ouvre une session Brave séparée (profil dédié app) en réutilisant la connexion Instagram du Brave existant."""
     headless = not args.show_window
     brave_dir = brave_user_data_dir_defaut()
     brave_profile_dir = getattr(args, "brave_profile_directory", "Default") or "Default"
-    holder["user_data_dir"] = str(brave_dir)
+    session_dir = SESSION_DIR
+    holder["user_data_dir"] = str(session_dir)
 
     if not brave_dir.exists():
         demander_connexion_manuelle()
 
-    if _brave_profile_verrouille(brave_dir):
-        raise SystemExit(
-            "Le profil Brave est ouvert/verrouillé.\n"
-            "→ Fermez complètement Brave, puis relancez l'application."
-        )
+    # Utilise une session dédiée à l'app pour ne pas dépendre du Brave déjà ouvert.
+    session_dir.mkdir(parents=True, exist_ok=True)
+    # Copier cookies/session depuis Brave existant si notre session n'est pas encore connectée
+    besoin_sync = not (session_dir / brave_profile_dir).exists()
 
-    log(f"Recherche du compte Instagram connecté dans Brave ({brave_profile_dir})...")
-    ctx, page = lancer_brave(pw, headless, user_data_dir=brave_dir, profile_directory=brave_profile_dir)
+    # On tente d'abord la session app existante
+    if not besoin_sync:
+        ctx, page = lancer_brave(pw, headless, user_data_dir=session_dir, profile_directory=brave_profile_dir)
+        holder["ctx"] = ctx
+        aller_accueil(page)
+        if detecter_verification(page):
+            raise VerificationRequise()
+        if est_connecte(page):
+            log("Session active : compte Instagram trouvé (session Brave app).")
+            return page
+        try:
+            ctx.close()
+        except Exception:
+            pass
+        holder["ctx"] = None
+        besoin_sync = True
+
+    # Synchronise depuis le profil Brave principal (même s'il est ouvert) puis ouvre une autre session Brave
+    log("Synchronisation de la session Instagram depuis le profil Brave...")
+    _copier_profil_brave_session(brave_dir, brave_profile_dir, session_dir)
+    ctx, page = lancer_brave(pw, headless, user_data_dir=session_dir, profile_directory=brave_profile_dir)
     holder["ctx"] = ctx
     aller_accueil(page)
     if detecter_verification(page):
         raise VerificationRequise()
     if not est_connecte(page):
-        ctx.close()
+        try:
+            ctx.close()
+        except Exception:
+            pass
         holder["ctx"] = None
         demander_connexion_manuelle()
     log("Session active : compte Instagram trouvé dans Brave.")
@@ -850,9 +958,11 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
     only_scroll = bool(getattr(args, "only_scroll", False))
     only_likes = bool(getattr(args, "only_likes", False))
     max_consecutifs = int(getattr(args, "max_consecutive_likes", 2) or 2)
+    max_scrolls = int(getattr(args, "max_scrolls", 0) or 0)
     mode = "scroll seulement" if only_scroll else ("likes seulement" if only_likes else "scroll + likes")
     cible_txt = "∞" if only_scroll else str(cible)
-    log(f"Objectif : {cible_txt} likes max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}, max likes consécutifs={max_consecutifs}, mode={mode}"
+    scroll_txt = str(max_scrolls) if max_scrolls > 0 else "∞"
+    log(f"Objectif : {cible_txt} likes max, {scroll_txt} scrolls max, {duree_max // 60} min max, taux de like ≈ {taux:.0%}, max likes consécutifs={max_consecutifs}, mode={mode}"
         f"{' [DRY-RUN]' if args.dry_run else ''}.")
     dernier_reload = time.monotonic()
     while True:
@@ -860,12 +970,16 @@ def boucle_principale(page, args, cible: int, duree_max: int) -> str:
             return "duree_max_atteinte"
         if not only_scroll and ETAT["likes"] >= cible:
             return "objectif_likes_atteint"
+        if max_scrolls > 0 and ETAT["scrolls"] >= max_scrolls:
+            return "objectif_scrolls_atteint"
         verifier_etat_page(page)
         gerer_popups(page)
         defiler_un_peu(page)
         ETAT["scrolls"] += 1
         log_progression()
         traiter_posts_visibles(page, libs, taux, args.dry_run, cible, only_scroll, only_likes, max_consecutifs)
+        if max_scrolls > 0 and ETAT["scrolls"] >= max_scrolls:
+            return "objectif_scrolls_atteint"
         time.sleep(random.uniform(*PAUSE_LECTURE))  # « lecture »
         if time.monotonic() - dernier_reload >= RELOAD_TOUTES_S:
             log("Rechargement périodique (libère la mémoire du DOM).")
@@ -885,13 +999,13 @@ def main() -> int:
         epilog=(
             "Processus:\n"
             "  1. Connectez-vous à Instagram dans Brave (manuellement).\n"
-            "  2. Fermez Brave complètement.\n"
-            "  3. Lancez: ./lancer.sh\n"
+            "  2. Lancez: ./lancer.sh (l'app ouvre sa propre session Brave).\n"
             "\n"
             "Exemples:\n"
+            "  ./lancer.sh --config                régler likes/scrolls/limites\n"
             "  ./lancer.sh                         scroll + likes (défaut)\n"
-            "  ./lancer.sh --only-scroll           scroll seulement, aucun like\n"
-            "  ./lancer.sh --only-likes            like les posts visibles (sans scroll aléatoire inutile)\n"
+            "  ./lancer.sh --only-scroll           scroll seulement\n"
+            "  ./lancer.sh --only-likes --max-likes 10\n"
             "  ./lancer.sh --dry-run --show-window test visible sans liker réellement\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -906,6 +1020,8 @@ def main() -> int:
     p.add_argument("--dry-run", action="store_true", help="simule les likes sans les effectuer (test sans action réelle)")
     p.add_argument("--max-likes", type=int, default=None,
                    help="nombre max de likes pour cette session (défaut: config ou aléatoire sûr)")
+    p.add_argument("--max-scrolls", type=int, default=None,
+                   help="nombre max de scrolls pour cette session (défaut: config ou illimité)")
     p.add_argument("--duration-min", type=int, default=None,
                    help="durée de fonctionnement en minutes (défaut: config ou aléatoire 15-25)")
     p.add_argument("--max-consecutive-likes", type=int, default=None,
@@ -922,6 +1038,8 @@ def main() -> int:
     cfg = charger_config()
     if args.max_likes is None:
         args.max_likes = int(cfg.get("max_likes", 0) or 0)
+    if args.max_scrolls is None:
+        args.max_scrolls = int(cfg.get("max_scrolls", 0) or 0)
     if args.duration_min is None:
         args.duration_min = int(cfg.get("duree_minutes", 0) or 0)
     if args.max_consecutive_likes is None:
@@ -937,25 +1055,40 @@ def main() -> int:
 
     stats = charger_stats()
     only_scroll = bool(getattr(args, "only_scroll", False))
+    only_likes = bool(getattr(args, "only_likes", False))
     max_likes = int(getattr(args, "max_likes", 0) or 0)
+    max_scrolls = int(getattr(args, "max_scrolls", 0) or 0)
     max_consecutifs = int(getattr(args, "max_consecutive_likes", 2) or 2)
     duration_min = int(getattr(args, "duration_min", 0) or 0)
-    daily_limit = normaliser_limite_quotidienne(cfg.get("daily_limit", PLAFOND_QUOTIDIEN))
-    restant = None if daily_limit is None else (daily_limit - likes_du_jour(stats))
+    daily_like_limit = normaliser_limite_quotidienne(cfg.get("daily_like_limit", PLAFOND_QUOTIDIEN))
+    daily_scroll_limit = normaliser_limite_quotidienne(cfg.get("daily_scroll_limit", None))
+    restant_likes = None if daily_like_limit is None else (daily_like_limit - likes_du_jour(stats))
+    restant_scrolls = None if daily_scroll_limit is None else (daily_scroll_limit - scrolls_du_jour(stats))
     if max_consecutifs < 1:
         max_consecutifs = 1
-    if not only_scroll and restant is not None and restant <= 0 and not args.dry_run:
-        log(f"Plafond quotidien atteint ({daily_limit} likes) : aucune action aujourd'hui.")
+    if not only_scroll and restant_likes is not None and restant_likes <= 0 and not args.dry_run:
+        log(f"Plafond quotidien likes atteint ({daily_like_limit}) : aucune action aujourd'hui.")
         return 0
+    if not only_likes and restant_scrolls is not None and restant_scrolls <= 0:
+        log(f"Plafond quotidien scrolls atteint ({daily_scroll_limit}) : aucune action aujourd'hui.")
+        return 0
+
     if max_likes > 0:
         cible = max_likes
     else:
         cible = random.randint(*CIBLE_LIKES)
-    if not args.dry_run and not only_scroll and restant is not None:
-        cible = min(cible, max(0, restant))
+    if not args.dry_run and not only_scroll and restant_likes is not None:
+        cible = min(cible, max(0, restant_likes))
     if only_scroll:
         cible = 0
+
+    cible_scrolls = None
+    if max_scrolls > 0:
+        cible_scrolls = max_scrolls
+    if restant_scrolls is not None:
+        cible_scrolls = restant_scrolls if cible_scrolls is None else min(cible_scrolls, max(0, restant_scrolls))
     args.max_consecutive_likes = max_consecutifs
+    args.max_scrolls = cible_scrolls if cible_scrolls is not None else 0
     if duration_min > 0:
         duree_max = duration_min * 60
     else:
